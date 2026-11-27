@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import re
+import threading
 import time
 import urllib.error
 from collections import defaultdict
@@ -23,7 +24,7 @@ from plex_queue.config import Config
 from plex_queue.deluge_remote import DelugeError
 from plex_queue.errors import public_error
 from plex_queue.imdb import infer_kind
-from plex_queue.service import Clarify, Service
+from plex_queue.service import Clarify, RequestBudget, Service
 from plex_queue.titles import (
     all_of_me_title,
     film_show_title,
@@ -94,17 +95,48 @@ Renames only strip movie release-junk folders; sample before renames all.
 class Limiter:
     def __init__(self) -> None:
         self._hits: dict[int, list[float]] = defaultdict(list)
+        # Request budgets are checked from worker threads as well as the event loop.
+        self._lock = threading.Lock()
 
     def allow(self, user_id: int, limit: int, window: int = 3600, cost: int = 1) -> bool:
+        return self.reserve(user_id, limit, window, cost) is not None
+
+    def reserve(
+        self, user_id: int, limit: int, window: int = 3600, cost: int = 1,
+    ) -> float | None:
+        """Record hit(s) if they fit. Returns a token for ``refund``, or None if full."""
         now = time.monotonic()
-        recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
-        need = max(1, int(cost))
-        if len(recent) + need > limit:
+        with self._lock:
+            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
+            need = max(1, int(cost))
+            if len(recent) + need > limit:
+                self._hits[user_id] = recent
+                return None
+            recent.extend([now] * need)
             self._hits[user_id] = recent
-            return False
-        recent.extend([now] * need)
-        self._hits[user_id] = recent
-        return True
+            return now
+
+    def refund(self, user_id: int, token: float) -> None:
+        """Give back exactly the hit that ``reserve`` recorded (by its token).
+
+        A hit that already aged out of the window is simply gone. Other in-flight
+        hits for the same user are never touched.
+        """
+        with self._lock:
+            hits = self._hits.get(user_id)
+            if hits and token in hits:
+                hits.remove(token)
+
+    def available(self, user_id: int, limit: int, window: int = 3600) -> int:
+        """How many more hits fit in the window (without recording any)."""
+        now = time.monotonic()
+        with self._lock:
+            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
+            self._hits[user_id] = recent
+            return max(0, limit - len(recent))
+
+
+LOOKUP_BUSY = "You're sending requests very quickly. Try again in a few minutes."
 
 
 LABEL_REPLY = re.compile(
@@ -120,7 +152,8 @@ def build_application(
     importer=None,
     address: GuestAddress | None = None,
 ) -> Application:
-    limiter = Limiter()
+    limiter = Limiter()  # hourly budget: only requests that add a torrent
+    lookup_limiter = Limiter()  # loose guard on lookups of any outcome
     claim_user_limiter = Limiter()
     claim_global_limiter = Limiter()
     pending: dict[int, str] = {}
@@ -488,14 +521,16 @@ def build_application(
             return
         uid = user_id(update) or 0
         is_owner = access.is_owner(uid)
+        # Visible budget: spent only when a request actually adds a torrent
+        # (see Service.request). Lookups that add nothing never use it.
         limit = 30 if is_owner else config.guest_hourly_limit
-        spent = 0
+        # Separate, loose guard so lookups that add nothing cannot flood the
+        # search services. Never shown as "your requests".
+        lookup_limit = config.guest_lookup_limit * (5 if is_owner else 1)
         if _needs_choice(query, kind):
-            # Charge before the IMDB lookup, including titles we still have to ask about.
-            if not limiter.allow(uid, limit, cost=1):
-                await reply(update, "Too many requests this hour. Try again later.")
+            if not lookup_limiter.allow(uid, lookup_limit):
+                await reply(update, LOOKUP_BUSY)
                 return
-            spent = 1
             inferred = await _work(lambda: infer_kind(query))
             if inferred in {"movie", "show"}:
                 kind = inferred
@@ -503,9 +538,12 @@ def build_application(
                 pending[uid] = query.strip()
                 await reply(update, _clarify_text(query), CHOOSE)
                 return
-        # Collection / "all seasons" sweeps fan out many nested lookups; charge more.
-        # Guests: one collection sweep per hour at the default limit of 5.
-        # Picking "TV show" on a bare title also fills all seasons.
+            lookup_paid = True
+        else:
+            lookup_paid = False
+        # Collection / "all seasons" sweeps fan out many nested lookups, so they
+        # weigh more on the lookup guard. Picking "TV show" on a bare title also
+        # fills all seasons.
         preview = parse_request(query)
         title = " ".join(
             str(preview.franchise or " ".join(preview.tokens)).split()
@@ -518,16 +556,21 @@ def build_application(
             and preview.episode is None
             and not film
         )
-        if (preview.collection or fills_show) and not film:
-            cost = 10 if is_owner else limit
-        else:
-            cost = 1
-        if cost > spent and not limiter.allow(uid, limit, cost=cost - spent):
-            await reply(update, "Too many requests this hour. Try again later.")
+        cost = 10 if (preview.collection or fills_show) and not film else 1
+        owed = cost - (1 if lookup_paid else 0)
+        if owed > 0 and not lookup_limiter.allow(uid, lookup_limit, cost=owed):
+            await reply(update, LOOKUP_BUSY)
             return
+        budget = RequestBudget(
+            limit=limit,
+            reserve=lambda: limiter.reserve(uid, limit),
+            release=lambda token: limiter.refund(uid, token),
+        )
         await reply(update, "Checking the library...")
         result = await _work(
-            lambda: service.request(query, kind=kind, as_guest=not is_owner)
+            lambda: service.request(
+                query, kind=kind, as_guest=not is_owner, user_id=uid, budget=budget,
+            )
         )
         if isinstance(result, Clarify):
             pending[uid] = result.query

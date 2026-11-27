@@ -63,6 +63,9 @@ class Config:
     otel_endpoint: str
     otel_service_name: str
     torznab: TorznabConfig | None = None
+    # Loose per-hour cap on title lookups (any outcome). Not the visible budget:
+    # only requests that add a torrent spend guest_hourly_limit.
+    guest_lookup_limit: int = 60
 
     @property
     def ready(self) -> bool:
@@ -148,8 +151,10 @@ def load_config(path: Path | str | None = None) -> Config:
         import_every=every * 60,
         tidy_auto=bool(tidy.get("auto") or False),
         tidy_buckets=derive_buckets(roots, movie_dirs, show_dirs, explicit),
-        guest_hourly_limit=max(1, int(telegram.get("guest_hourly_limit") or 5)),
-        guest_max_active=max(0, int(telegram.get("guest_max_active") or 3)),
+        guest_hourly_limit=max(1, _int_setting(telegram.get("guest_hourly_limit"), 5)),
+        # 0 is a real value here: it turns the per-guest active cap off.
+        guest_max_active=max(0, _int_setting(telegram.get("guest_max_active"), 3)),
+        guest_lookup_limit=max(1, _int_setting(telegram.get("guest_lookup_limit"), 60)),
         otel_enabled=bool(otel.get("enabled") or False),
         otel_endpoint=str(otel.get("endpoint") or "http://127.0.0.1:4317").strip(),
         otel_service_name=str(otel.get("service_name") or "plex-queue").strip()
@@ -159,6 +164,13 @@ def load_config(path: Path | str | None = None) -> Config:
             ssh_local_port=int(ssh.get("local_port") or 15884),
         ),
     )
+
+
+def _int_setting(raw, default: int) -> int:
+    """Integer from YAML; only a missing or blank value falls back to the default."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    return int(raw)
 
 
 def validate_search_endpoint(endpoint: str, *, resolve: bool = True) -> str:

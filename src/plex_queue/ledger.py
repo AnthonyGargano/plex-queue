@@ -46,7 +46,14 @@ class Ledger:
         *,
         replace_path: str | None = None,
         replace_height: int | None = None,
+        requested_by: int | None = None,
     ) -> None:
+        """Remember a label for a torrent.
+
+        ``requested_by`` is the Telegram id of whoever added it. Pass it only when
+        this call actually added the torrent: passing it sets (and replaces) the
+        requester, and omitting it keeps whoever is already recorded.
+        """
         with self._lock:
             data = self._ensure()
             digest = info_hash.lower()
@@ -62,6 +69,8 @@ class Ledger:
             title_key = _title_key_for_label(label)
             if title_key:
                 current["title_key"] = title_key
+            if requested_by:
+                current["requested_by"] = int(requested_by)
             if replace_path:
                 current["replace_path"] = replace_path
                 current["replace_height"] = replace_height
@@ -93,6 +102,9 @@ class Ledger:
             return {key: dict(value) for key, value in self._ensure().get("states", {}).items()}
 
     def mark(self, info_hash: str, **fields) -> None:
+        # Who added a torrent is written only by remember() when it is really
+        # added; later status updates must never rewrite it.
+        fields.pop("requested_by", None)
         with self._lock:
             data = self._ensure()
             states = data.setdefault("states", {})

@@ -98,6 +98,12 @@ Do not put your user profile (e.g. `C:\Users\…`) in a Plex library path — fu
 
 Guests who are `/allow`ed can request titles and view queue status; they cannot tidy, refresh, or remove torrents.
 
+Guest limits (set under `telegram:` in `config.yaml`):
+
+- `guest_hourly_limit` (default 5) counts only requests that actually add a torrent to Deluge. A title that is already on Plex, or a lookup that adds nothing, is free.
+- `guest_max_active` (default 3) is how many unfinished downloads each guest may have at once. Only that guest's own downloads count, so a long queue from you or from other guests does not block them. `0` turns it off.
+- `guest_lookup_limit` (default 60) is a loose per-hour guard on lookups of any outcome, there only to stop floods.
+
 ## Setup
 
 1. In Telegram, open `@BotFather`, create a bot, and copy the token.

@@ -7,9 +7,17 @@ telegram:
   owner_id: 0
   # Prefer empty here and /allow after claim. YAML entries cannot be removed with /deny.
   allowed_user_ids: []
-  # Guests (non-owner) request budget per hour and max unfinished Deluge torrents.
+  # Guest limits (the owner is not capped by guest_max_active).
+  # guest_hourly_limit: requests per hour that actually add a torrent to Deluge.
+  #   Lookups that find the title already on Plex, or add nothing, do not count.
   guest_hourly_limit: 5
+  # guest_max_active: unfinished Deluge torrents each guest may have at once. It counts
+  #   only that guest's own downloads, so one person's queue never blocks another.
+  #   0 turns the cap off.
   guest_max_active: 3
+  # guest_lookup_limit: loose per-hour guard on title lookups of any outcome (owner gets 5x).
+  #   Collection and all-seasons requests weigh 10. It exists only to stop lookup floods.
+  guest_lookup_limit: 60
 
 vm:
   name: UbuntuClean

@@ -4,6 +4,7 @@ import logging
 import sqlite3
 import threading
 import urllib.error
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -68,6 +69,30 @@ class Clarify:
     text: str
 
 
+@dataclass(frozen=True)
+class RequestBudget:
+    """Hourly allowance that is spent only when a request adds a torrent.
+
+    ``reserve`` takes one slot atomically right before a torrent is added and
+    returns a token for it (None when no slot is left). ``release`` hands that
+    exact slot back when the request ends without having added anything.
+    Lookups that add nothing never end up spending.
+    """
+
+    limit: int
+    reserve: Callable[[], object | None]
+    release: Callable[[object], None]
+
+
+@dataclass
+class _RequestContext:
+    user_id: int | None = None
+    budget: RequestBudget | None = None
+    charged: bool = False  # a budget slot is reserved for this request
+    token: object | None = None  # identifies that slot for release
+    added: bool = False  # a torrent was really added
+
+
 class Service:
     def __init__(
         self,
@@ -101,40 +126,124 @@ class Service:
         self.plex_db = Path(plex_db) if plex_db else getattr(library, "plex_db", None)
         self.guest_max_active = max(0, int(guest_max_active or 0))
         self._lock = threading.RLock()
+        # One request runs on one worker thread; collection and season fills
+        # call request() recursively, so the context lives per thread.
+        self._local = threading.local()
 
-    def guest_active_count(self, torrents: list | None = None) -> int:
-        """Count incomplete Deluge torrents (optional pre-fetched list)."""
+    def _ctx(self) -> _RequestContext | None:
+        return getattr(self._local, "ctx", None)
+
+    def _requester(self) -> int | None:
+        ctx = self._ctx()
+        return ctx.user_id if ctx is not None else None
+
+    def _reserve_budget(self, brief: bool) -> str | None:
+        """Reserve this request's hourly slot just before adding a torrent.
+
+        Returns a user message when the allowance is already used up. Once a slot
+        is reserved, the rest of the same request adds for free. The slot is
+        handed back in ``request`` if nothing ends up being added.
+        """
+        ctx = self._ctx()
+        if ctx is None or ctx.budget is None or ctx.charged:
+            return None
+        token = ctx.budget.reserve()
+        if token is not None:
+            ctx.charged = True
+            ctx.token = token
+            return None
+        if brief:
+            return "Hourly limit reached"
+        return (
+            f"You've reached your limit of {ctx.budget.limit} requests that add "
+            "downloads this hour. Titles already on Plex don't count. Try again later."
+        )
+
+    def _spent(self) -> None:
+        """Note that a torrent was really added, so the reserved slot stays spent."""
+        ctx = self._ctx()
+        if ctx is not None:
+            ctx.added = True
+
+    def guest_active_count(
+        self, torrents: list | None = None, user_id: int | None = None,
+    ) -> int:
+        """Count incomplete Deluge torrents (optional pre-fetched list).
+
+        With ``user_id`` (and a ledger) only torrents that person added count, so
+        one person's queue never uses up someone else's allowance. Without it,
+        every unfinished torrent counts.
+        """
         items = torrents if torrents is not None else self.deluge.list_torrents()
-        return sum(
-            1 for torrent in items
+        incomplete = [
+            torrent for torrent in items
             if not is_complete(torrent.state, torrent.progress)
+        ]
+        if user_id is None or self.ledger is None:
+            return len(incomplete)
+        states = self.ledger.states()
+        return sum(
+            1 for torrent in incomplete
+            if (states.get(torrent.hash.lower()) or {}).get("requested_by") == user_id
         )
 
     def guest_queue_blocked(
         self, extra: int = 1, *, active: int | None = None, torrents: list | None = None,
+        user_id: int | None = None,
     ) -> str | None:
-        """Return a user message when guests should not start more downloads.
+        """Return a user message when this guest should not start more downloads.
 
         ``extra`` is how many magnets are about to be added (default one).
         Pass ``active`` to use a local running count (avoids stale re-lists and
-        mid-loop false blocks after a batch was pre-checked).
+        mid-loop false blocks after a batch was pre-checked). The count is the
+        requesting guest's own unfinished torrents.
         """
         max_active = self.guest_max_active
         if max_active <= 0:
             return None
+        if user_id is None:
+            user_id = self._requester()
         if active is None:
-            active = self.guest_active_count(torrents)
+            active = self.guest_active_count(torrents, user_id)
         if active + max(1, int(extra)) > max_active:
             return (
-                f"There are already {active} active downloads "
-                f"(guest limit {max_active}). Try again later or ask the owner."
+                f"You already have {active} unfinished downloads "
+                f"(guest limit {max_active}). Try again once some finish, "
+                "or ask the owner."
             )
         return None
 
     def request(
         self, query: str, kind: str | None = None, resolver=None,
         collection_resolver=None, brief: bool = False, as_guest: bool = False,
-        kind_lookup=None,
+        kind_lookup=None, user_id: int | None = None,
+        budget: RequestBudget | None = None,
+    ) -> str | Clarify:
+        """Look up a title and queue it when needed.
+
+        ``user_id`` records who added any torrent (for per-guest active caps).
+        ``budget`` is spent once, and only if a torrent is actually added.
+        """
+        if self._ctx() is not None:
+            # Nested call from a collection or season fill: same request.
+            return self._request_body(
+                query, kind, resolver, collection_resolver, brief, as_guest, kind_lookup,
+            )
+        ctx = _RequestContext(user_id=user_id, budget=budget)
+        self._local.ctx = ctx
+        try:
+            return self._request_body(
+                query, kind, resolver, collection_resolver, brief, as_guest, kind_lookup,
+            )
+        finally:
+            self._local.ctx = None
+            if ctx.charged and not ctx.added and ctx.budget is not None:
+                # Reserved a slot but nothing was added (a failed add, say).
+                ctx.budget.release(ctx.token)
+
+    def _request_body(
+        self, query: str, kind: str | None, resolver, collection_resolver,
+        brief: bool, as_guest: bool, kind_lookup,
     ) -> str | Clarify:
         display = cleaned_title(query)
         parsed = parse_request(query)
@@ -328,8 +437,16 @@ class Service:
                 blocked = self.guest_queue_blocked()
                 if blocked:
                     return "Guest download limit reached" if brief else blocked
+            over_budget = self._reserve_budget(brief)
+            if over_budget:
+                return over_budget
             self.deluge.add_magnet(magnet_uri(decision.hit))
-            self._remember(decision.hit.info_hash, parsed, display, decision.replacing)
+            # Deluge accepted it: the slot stays spent even if the ledger write fails.
+            self._spent()
+            self._remember(
+                decision.hit.info_hash, parsed, display, decision.replacing,
+                requester=self._requester(),
+            )
 
         shown = _pretty_name(decision.hit.name)
         if decision.replacing and decision.replacing.height:
@@ -433,16 +550,24 @@ class Service:
                 planned.append((ep, hit, replacing))
             # Guests: all-or-nothing against a local active count so mid-loop
             # re-lists cannot under-count or claim the limit after a partial add.
-            local_active = self.guest_active_count(torrents)
+            local_active = self.guest_active_count(torrents, self._requester())
             if as_guest and planned:
                 blocked = self.guest_queue_blocked(
                     extra=len(planned), active=local_active,
                 )
                 if blocked:
                     return blocked if not brief else "Guest download limit reached"
+            if planned:
+                over_budget = self._reserve_budget(brief)
+                if over_budget:
+                    return over_budget
             for ep, hit, replacing in planned:
                 self.deluge.add_magnet(magnet_uri(hit))
-                self._remember(hit.info_hash, parsed, display, replacing, episode=ep)
+                self._spent()
+                self._remember(
+                    hit.info_hash, parsed, display, replacing, episode=ep,
+                    requester=self._requester(),
+                )
                 torrents.append(
                     Torrent(hit.info_hash, hit.name, "Queued", 0, 0, 0)
                 )
@@ -536,7 +661,7 @@ class Service:
         misses = 0
         last_hit = max(owned_seasons) if owned_seasons else 0
         stopped_after = None
-        guest_capped = False
+        stop_note = ""
         for season in range(1, MAX_SHOW_SEASONS + 1):
             result = self.request(
                 f"{shown} S{season:02d}", kind="show", brief=True, as_guest=as_guest,
@@ -562,9 +687,13 @@ class Service:
             else:
                 blocked += 1
             lines.append(f"{label}: {result}")
-            # Stop probing further seasons once the guest active cap is hit.
-            if as_guest and "guest download limit" in result.lower():
-                guest_capped = True
+            # Stop probing further seasons once a cap is hit.
+            lowered = result.lower()
+            if "hourly limit reached" in lowered:
+                stop_note = "\nStopped at the hourly request limit."
+                break
+            if as_guest and "guest download limit" in lowered:
+                stop_note = "\nStopped at the guest download limit."
                 break
         if not lines:
             return (
@@ -580,8 +709,7 @@ class Service:
                 f"\nNo releases found after S{stopped_after:02d} "
                 "(checked the next seasons in the index)."
             )
-        if guest_capped:
-            text += "\nStopped at the guest download limit."
+        text += stop_note
         return text
 
     def listing(self, which: str) -> str:
@@ -1531,7 +1659,13 @@ class Service:
         replacing=None,
         *,
         episode: int | None = None,
+        requester: int | None = None,
     ) -> None:
+        """Label a torrent in the ledger.
+
+        Pass ``requester`` only where this call just added the torrent. Already
+        queued torrents keep whoever added them.
+        """
         if self.ledger is None or parsed.kind not in {"movie", "show"}:
             return
         title = display or " ".join(parsed.tokens)
@@ -1549,6 +1683,7 @@ class Service:
             Label(parsed.kind, title, parsed.year, parsed.season, ep),
             replace_path=replace_path,
             replace_height=replace_height,
+            requested_by=requester,
         )
 
 
