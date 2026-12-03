@@ -1063,8 +1063,9 @@ def test_recovery_undoes_false_standup_promotions(tmp_path):
             "movie", "Star Wars: Episode I - The Phantom Menace", 1999, None, None, None,
             1080, str(star_now), ("star",),
         ),
+        # Colon-free after move — still a real special (must not undo).
         Copy(
-            "movie", "Jim Gaffigan: The Skinny", 2024, None, None, None, 1080, str(gaff_now),
+            "movie", "Jim Gaffigan The Skinny", 2024, None, None, None, 1080, str(gaff_now),
             ("jim",),
         ),
         Copy(
@@ -1107,6 +1108,60 @@ def test_recovery_undoes_false_standup_promotions(tmp_path):
     assert any("Pirates" in title for title in titles)
     # Real person-special title stays on standup (no undo).
     assert not any("Gaffigan" in title for title in titles)
+
+
+def test_recovery_keeps_documentary_to_standup_person_special(tmp_path):
+    from plex_queue.tidy import _recovery_actions
+
+    docs = tmp_path / "Documentary"
+    standup = tmp_path / "Standup"
+    for path in (docs, standup):
+        path.mkdir()
+    now = standup / "Bill Burr Drop Dead Years (2025)" / "Bill.Burr.mkv"
+    orig = docs / "Bill Burr Drop Dead Years (2025)" / "Bill.Burr.mkv"
+    bio_now = standup / "Robin Williams Come Inside My Mind (2018)" / "Robin.mkv"
+    bio_orig = docs / "Robin Williams Come Inside My Mind (2018)" / "Robin.mkv"
+    for path in (now, orig, bio_now, bio_orig):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 40)
+    buckets = derive_buckets([docs, standup], movie_dirs=[])
+    copies = [
+        # Colon-free Plex title after the move must still stay on Standup.
+        Copy(
+            "movie", "Bill Burr Drop Dead Years", 2025, None, None, None, 1080,
+            str(now), ("bill", "burr"),
+        ),
+        Copy(
+            "movie", "Robin Williams: Come Inside My Mind", 2018, None, None, None,
+            1080, str(bio_now), ("robin", "williams"),
+        ),
+    ]
+    prior = [
+        {
+            "kind": "move",
+            "status": "done",
+            "source": str(orig),
+            "dest": str(now),
+            "detail": "Misplaced in documentary; move to standup.",
+        },
+        {
+            "kind": "move",
+            "status": "done",
+            "source": str(bio_orig),
+            "dest": str(bio_now),
+            "detail": "Misplaced in documentary; move to standup.",
+        },
+    ]
+    actions = _recovery_actions(
+        copies,
+        buckets,
+        prior,
+        free_of=lambda _path: 10 * 1024 ** 3,
+        margin=0,
+    )
+    titles = {action.title for action in actions}
+    assert not any("Burr" in title for title in titles)
+    assert any("Come Inside My Mind" in title for title in titles)
 
 
 def test_recovery_undoes_episode_yanked_to_movies_without_extra_folder(tmp_path):

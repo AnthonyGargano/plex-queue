@@ -158,7 +158,10 @@ _NOT_STANDUP_TITLE = re.compile(
     r"what dreams may come|popeye|cadillac man|the fisher king|"
     r"awakenings|dead poets|good will hunting|insomnia|"
     # Bio docs / award ceremonies — not standup specials.
-    r"come inside my mind|mark twain prize|kennedy center"
+    r"come inside my mind|mark twain prize|kennedy center|"
+    # Comedian-led narrative features (colon-free recovery must not keep these).
+    r"ride along|beverly hills cop|nutty professor|doctor dolittle|"
+    r"the holy man|bowfinger|showtime|meet dave|tower heist|dreamgirls"
     r")\b"
     r"|\b(?:the\s+)?movie\b|\bsequel\b|\bvol\.?\b|\bvolume\b|\bepisode\b|"
     r"\bpart\s+\d\b",
@@ -965,7 +968,8 @@ def _misplaced_actions(
             continue
         # Trust intentional specialized shelves entirely (christmas/kids/anime/…).
         # Exception: Plex often parks standup specials on Documentary; a clear
-        # person-special title may leave Documentary for Standup.
+        # person-special title may leave for Standup (title-only — no genre-only
+        # path, which would ping-pong with recovery that has no genre data).
         if current in _SPECIALIZED_BUCKETS:
             title = " ".join(
                 part for part in [(copy.show or ""), copy.title] if part
@@ -973,7 +977,7 @@ def _misplaced_actions(
             if not (
                 current == "documentary"
                 and wanted == "standup"
-                and _looks_like_standup_special(title)
+                and _keep_on_standup_shelf(title)
             ):
                 continue
         # Show shelves keep extras, holiday episodes, and documentary/standup
@@ -1037,15 +1041,16 @@ def _recovery_actions(
                 (to_bucket, Path(current_path).name.casefold())
             ) or []
             dest_folder = Path(current_path).parent.name.casefold()
-            if to_bucket in _SPECIALIZED_BUCKETS and len(candidates) == 1:
-                copy = candidates[0]
-            else:
-                ranked = [
-                    item for item in candidates
-                    if dest_folder
-                    and dest_folder in Path(item.path).parent.name.casefold()
-                ]
-                copy = ranked[0] if len(ranked) == 1 else None
+            # Require parent-folder overlap either direction (folder may grow
+            # or shrink after the move). Basename-only is not enough.
+            ranked = []
+            for item in candidates:
+                parent = Path(item.path).parent.name.casefold()
+                if dest_folder and parent and (
+                    dest_folder in parent or parent in dest_folder
+                ):
+                    ranked.append(item)
+            copy = ranked[0] if len(ranked) == 1 else None
         if copy is None:
             continue
         if path_key(copy.path) in seen:
@@ -1110,8 +1115,15 @@ def _should_undo_move(
 ) -> bool:
     if from_bucket == to_bucket:
         return False
-    # Never should have left an intentional specialized shelf.
+    # Never should have left an intentional specialized shelf — except clear
+    # person specials that Plex parked on Documentary (mirrors misplaced).
     if from_bucket in _SPECIALIZED_BUCKETS:
+        if (
+            from_bucket == "documentary"
+            and to_bucket == "standup"
+            and _keep_on_standup_shelf(title)
+        ):
+            return False
         return True
     # Comedy "Title: Subtitle" false positives dumped features into Standup.
     if to_bucket == "standup" and from_bucket in {
@@ -1121,7 +1133,7 @@ def _should_undo_move(
             copy.kind == "episode" or copy.season is not None
         ):
             return True
-        return not _looks_like_standup_special(title)
+        return not _keep_on_standup_shelf(title)
     # Show→movies (etc.) only when the original path/title looks like an extra
     # or episode — do not yank real features that lived under Shows.
     if from_bucket in _SHOW_FAMILY and to_bucket not in _SHOW_FAMILY:
@@ -1213,6 +1225,23 @@ def _looks_like_standup_special(title: str) -> bool:
     if ":" in text or _STANDUP_SPECIAL.search(text):
         return True
     return bool(_STANDUP_SPECIALISH.search(text))
+
+
+def _keep_on_standup_shelf(title: str) -> bool:
+    """True when recovery / doc→standup should treat ``title`` as intentional standup.
+
+    Slightly broader than ``_looks_like_standup_special``: after a move Plex may
+    drop the colon, so a known comedian + denylist is enough to keep the file.
+    """
+    if _looks_like_standup_special(title):
+        return True
+    text = (title or "").strip()
+    if not text or "concert" in text.casefold():
+        return False
+    if _NOT_STANDUP_TITLE.search(text):
+        return False
+    core = _title_core(text)
+    return bool(core and _comedian_in_title(core))
 
 
 def _propose_move(
