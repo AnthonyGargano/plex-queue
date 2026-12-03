@@ -156,7 +156,9 @@ _NOT_STANDUP_TITLE = re.compile(
     r"world'?s greatest dad|license to wed|father'?s day|rv|boulevard|"
     r"absolute power|august rush|bicentennial man|"
     r"what dreams may come|popeye|cadillac man|the fisher king|"
-    r"awakenings|dead poets|good will hunting|insomnia"
+    r"awakenings|dead poets|good will hunting|insomnia|"
+    # Bio docs / award ceremonies — not standup specials.
+    r"come inside my mind|mark twain prize|kennedy center"
     r")\b"
     r"|\b(?:the\s+)?movie\b|\bsequel\b|\bvol\.?\b|\bvolume\b|\bepisode\b|"
     r"\bpart\s+\d\b",
@@ -1138,17 +1140,19 @@ def _should_undo_move(
 # Comedians whose specials often omit the "Name: Special" colon form
 # ("George Carlin Personal Favorites"). Matched against the stripped title core.
 _STANDUP_COMEDIANS = frozenset({
-    "ali wong", "amy schumer", "andrew schulz", "anthony jeselnik",
+    "alex borstein", "ali wong", "amy schumer", "andrew schulz", "anthony jeselnik",
     "bert kreischer", "bill burr", "bo burnham", "brad williams",
-    "chris rock", "dave chappelle", "eddie izzard", "eddie murphy",
+    "chris rock", "conan o'brien", "conan obrien", "dave chappelle",
+    "david spade", "eddie izzard", "eddie murphy",
     "ellen degeneres", "gabriel iglesias", "george carlin", "hannah gadsby",
-    "hasan minhaj", "iliza shlesinger", "jerry seinfeld", "jim gaffigan",
-    "jimmy carr", "jo koy", "joe rogan", "john mulaney", "katt williams",
-    "kevin hart", "leanne morgan", "louis c.k", "louis ck", "michelle wolf",
-    "mitch hedberg", "nate bargatze", "norm macdonald", "patton oswalt",
-    "richard pryor", "robin williams", "sarah silverman", "sebastian maniscalco",
-    "steven wright", "taylor tomlinson", "tom segura", "trevor noah",
-    "whitney cummings", "zach galifianakis",
+    "hasan minhaj", "iliza shlesinger", "jason leong", "jerry seinfeld",
+    "jim gaffigan", "jimmy carr", "jo koy", "joe rogan", "john mulaney",
+    "katt williams", "kevin hart", "leanne morgan", "louis c.k", "louis ck",
+    "michelle wolf", "mitch hedberg", "moses storm", "nate bargatze",
+    "norm macdonald", "patton oswalt", "richard pryor", "robin williams",
+    "sarah silverman", "sebastian maniscalco", "steven wright",
+    "taylor tomlinson", "tom segura", "trevor noah", "whitney cummings",
+    "zach galifianakis",
 })
 
 
@@ -1158,8 +1162,13 @@ _STANDUP_SPECIALISH = re.compile(
     r"(?i)\b(?:"
     r"special|live|unplugged|favorites?|greatest|hits|collection|bits?|"
     r"standup|stand[\s-]?up|comedy|jammin|hour|raw\b|killed|"
-    r"mark twain|kennedy center|personal favorites"
+    r"personal favorites"
     r")\b"
+)
+
+_HONORIFIC_PREFIX = re.compile(
+    r"^(?:dr|ms|mr|mrs)\.?\s+",
+    re.IGNORECASE,
 )
 
 
@@ -1172,6 +1181,7 @@ def _comedian_in_title(core: str) -> bool:
     norm = re.sub(r"\s+", " ", (core or "").replace(":", " ")).strip()
     if not norm:
         return False
+    norm = _HONORIFIC_PREFIX.sub("", norm)
     for name in _STANDUP_COMEDIANS:
         # "louis c.k" → "louis c k" to match dot→space in ``_title_core``.
         name_spaced = re.sub(r"\s+", " ", name.replace(".", " ")).strip()

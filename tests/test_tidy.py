@@ -871,6 +871,35 @@ def test_classify_standup_specials_not_documentary():
     ) == "standup"
     assert classify_copy(
         Copy(
+            "movie", "David Spade: Dandelion", 2025, None, None, None, 1080, "x",
+            ("david", "spade"),
+        ),
+        set(),
+    ) == "standup"
+    assert classify_copy(
+        Copy(
+            "movie", "Dr Jason Leong: Ride with Caution", 2023, None, None, None,
+            1080, "x", ("jason", "leong"),
+        ),
+        set(),
+    ) == "standup"
+    # Bio docs / Mark Twain Prize ceremonies stay out of Standup.
+    assert classify_copy(
+        Copy(
+            "movie", "Robin Williams: Come Inside My Mind", 2018, None, None, None,
+            1080, "x", ("robin", "williams"),
+        ),
+        {"documentary"},
+    ) == "documentary"
+    assert classify_copy(
+        Copy(
+            "movie", "George Carlin: The Mark Twain Prize", 2009, None, None, None,
+            1080, "x", ("george", "carlin"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
             "movie", "Men in Black: International", 2019, None, None, None, 1080, "x",
             ("men",),
         ),
