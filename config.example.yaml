@@ -100,6 +100,11 @@ otel:
 tidy:
   auto: false
   # Optional. When omitted, buckets are derived from library.roots + import folders.
+  # Prefer explicit buckets when roots use numbered names (Movies2 / Kids Movies2).
+  # Kids classification uses Plex content rating + genres:
+  #   kids movies ← kids/children, family+animation, G+family|animation, or
+  #                 PG+family without drama/romance/crime/…; never PG-13/R
+  #   kids shows  ← kids/children, family+animation, or TV-Y/TV-Y7 only
   # buckets:
   #   movies: ['D:\Movies', 'I:\Movies']
   #   shows: ['D:\Shows', 'E:\Shows']

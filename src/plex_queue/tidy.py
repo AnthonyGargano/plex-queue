@@ -103,8 +103,25 @@ _STANDUP = re.compile(r"\bstand[\s-]?up\b|\bstandup\b", re.IGNORECASE)
 _STANDUP_CHARITY = re.compile(r"\bstand[\s-]?up\s+to\b", re.IGNORECASE)
 _WORKOUT = re.compile(r"\bworkout\w*\b|\bfitness\b", re.IGNORECASE)
 _PWNAGE = re.compile(r"\bpwnage\b", re.IGNORECASE)
-_MOVIE = re.compile(r"\bmovies?\b", re.IGNORECASE)
-_SHOW = re.compile(r"\bshows?\b", re.IGNORECASE)
+# Optional trailing digits so Movies2 / Shows4 / Kids Movies2 still match.
+_MOVIE = re.compile(r"\bmovies?\d*\b", re.IGNORECASE)
+_SHOW = re.compile(r"\bshows?\d*\b", re.IGNORECASE)
+
+# Plex content ratings that belong on the adult Movies/Shows shelves.
+_ADULT_RATINGS = frozenset({
+    "pg-13", "pg13", "r", "nc-17", "nc17", "tv-14", "tv14", "tv-ma", "tvma",
+    "m", "ma", "18", "18+", "17+",
+})
+# Little-kid ratings → kids shelf even without Animation genre.
+_KIDS_RATINGS = frozenset({
+    "g", "tv-y", "tvy", "tv-g", "tvg", "tv-y7", "tvy7", "tv-y7-fv",
+})
+# Live-action PG+Family is kids only when these "adult drama" genres are absent
+# (Minecraft / Super Mario yes; Finding Neverland / Center Stage no).
+_NOT_LIVEACTION_KIDS = frozenset({
+    "drama", "romance", "biography", "thriller", "horror", "crime", "war",
+    "western", "history",
+})
 
 GENRE_BUCKETS = {
     "anime": "anime",
@@ -472,7 +489,79 @@ def _shelf_from_library(label, library, buckets) -> str | None:
     return None
 
 
-def classify_copy(copy: Copy, genres: set[str] | None = None) -> str | None:
+def normalize_content_rating(value: str | None) -> str:
+    """Lowercase Plex content rating with spaces/punctuation stripped lightly."""
+    text = (value or "").strip().lower()
+    if not text:
+        return ""
+    text = text.replace(" ", "")
+    return text
+
+
+def is_adult_rating(value: str | None) -> bool:
+    """True for PG-13 / R / TV-MA style ratings that must leave kids shelves."""
+    return normalize_content_rating(value) in _ADULT_RATINGS
+
+
+def is_kids_rating(value: str | None) -> bool:
+    """True for G / TV-Y / TV-G / TV-Y7."""
+    return normalize_content_rating(value) in _KIDS_RATINGS
+
+
+def _kids_from_genres_and_rating(
+    tags: set[str],
+    content_rating: str | None,
+    *,
+    episode: bool,
+) -> str | None:
+    """Kids shelf decision shared by classify_copy.
+
+    Settled rules:
+    - PG-13 / R / TV-14 / TV-MA never land on kids (poster can look kid-friendly).
+    - Explicit kids/children, or family+animation → kids.
+    - Movies: G/TV-G/TV-Y only with family, animation, or kids tags (bare G
+      keeps Gone with the Wind on Movies).
+    - Shows: only TV-Y / TV-Y7 from rating (bare TV-G pulls cooking shows /
+      All in the Family); otherwise need kids/children or family+animation.
+    - Movies: PG + family, without drama/romance/crime/… → kids (Minecraft;
+      not Finding Neverland). PG alone never kids for TV episodes.
+    """
+    if is_adult_rating(content_rating):
+        return None
+    rating = normalize_content_rating(content_rating)
+    kids = False
+    if tags & _KIDS_EXPLICIT or ("family" in tags and "animation" in tags):
+        kids = True
+    elif episode:
+        # Preschool TV ratings only — not TV-G sitcoms / food TV.
+        if rating in {"tv-y", "tvy", "tv-y7", "tvy7", "tv-y7-fv"}:
+            kids = True
+    else:
+        # Bare G is too broad for movies (Gone with the Wind, North by
+        # Northwest). Require family/animation/kids tags with the rating.
+        if is_kids_rating(content_rating) and (
+            tags & _KIDS_EXPLICIT
+            or "family" in tags
+            or "animation" in tags
+        ):
+            kids = True
+        elif (
+            rating == "pg"
+            and "family" in tags
+            and not (tags & _NOT_LIVEACTION_KIDS)
+        ):
+            kids = True
+    if not kids:
+        return None
+    return "kids_shows" if episode else "kids_movies"
+
+
+def classify_copy(
+    copy: Copy,
+    genres: set[str] | None = None,
+    *,
+    content_rating: str | None = None,
+) -> str | None:
     """Return a bucket family hint: kids/anime/christmas/documentary/standup/workouts/movies/shows."""
     tags = {tag.lower() for tag in (genres or set())}
     episode = copy.kind == "episode" or copy.season is not None
@@ -489,8 +578,11 @@ def classify_copy(copy: Copy, genres: set[str] | None = None) -> str | None:
         return "standup"
     if "anime" in tags:
         return "anime_shows" if episode else "anime_movies"
-    if tags & _KIDS_EXPLICIT or ("family" in tags and "animation" in tags):
-        return "kids_shows" if episode else "kids_movies"
+    kids_bucket = _kids_from_genres_and_rating(
+        tags, content_rating, episode=episode,
+    )
+    if kids_bucket:
+        return kids_bucket
     # Holiday genre on movies only; never from bare "holiday" in a title
     # (Roman Holiday is a romance, not Christmas). Title cues cover Bad Santa /
     # Jingle All the Way without waiting on Plex genres.
@@ -544,7 +636,10 @@ def audit(
     actions: list[Action] = []
     upgrade_paths = {path_key(path) for path in (upgrade_paths or set())}
     plex_known = _plex_known_paths(plex_db)
-    genres_by_path = _plex_genres_by_path(plex_db) if plex_db else {}
+    genres_by_path: dict[str, set[str]] = {}
+    ratings_by_path: dict[str, str] = {}
+    if plex_db:
+        genres_by_path, ratings_by_path = _plex_genres_and_ratings(plex_db)
     sections = []
     if plex_db and plex_db.exists():
         try:
@@ -559,6 +654,7 @@ def audit(
     actions.extend(_orphan_actions(copies, plex_known, sections, roots))
     recovered = _recovery_actions(
         copies, buckets, prior_moves or (), free_of, margin,
+        ratings_by_path=ratings_by_path,
     )
     actions.extend(recovered)
     recovered_keys = {path_key(action.source) for action in recovered if action.source}
@@ -566,6 +662,7 @@ def audit(
         _misplaced_actions(
             copies, buckets, genres_by_path, free_of, margin,
             skip_paths=recovered_keys,
+            ratings_by_path=ratings_by_path,
         )
     )
     actions.extend(_layout_actions(copies, buckets))
@@ -946,9 +1043,11 @@ def _misplaced_actions(
     free_of,
     margin: int,
     skip_paths: set[str] | None = None,
+    ratings_by_path: dict[str, str] | None = None,
 ) -> list[Action]:
     actions = []
     skip_paths = skip_paths or set()
+    ratings_by_path = ratings_by_path or {}
     for copy in copies:
         if path_key(copy.path) in skip_paths:
             continue
@@ -961,29 +1060,48 @@ def _misplaced_actions(
         # Extras/featurettes stay with the parent show tree.
         if _looks_like_extra(copy.path):
             continue
-        wanted = classify_copy(copy, genres_by_path.get(path_key(copy.path)))
+        rating = ratings_by_path.get(path_key(copy.path))
+        wanted = classify_copy(
+            copy,
+            genres_by_path.get(path_key(copy.path)),
+            content_rating=rating,
+        )
         if not wanted or wanted not in buckets:
             continue
         if current == wanted:
             continue
         # Trust intentional specialized shelves entirely (christmas/kids/anime/…).
-        # Exception: Plex often parks standup specials on Documentary; a clear
-        # person-special title may leave for Standup (title-only — no genre-only
-        # path, which would ping-pong with recovery that has no genre data).
+        # Exceptions:
+        # - Documentary → Standup for clear person specials.
+        # - Kids → Movies/Shows when Plex rating is PG-13/R/TV-MA (Kindergarten
+        #   Cop style posters must not stay on the kids shelf).
         if current in _SPECIALIZED_BUCKETS:
             title = " ".join(
                 part for part in [(copy.show or ""), copy.title] if part
             )
-            if not (
+            allow_doc_standup = (
                 current == "documentary"
                 and wanted == "standup"
                 and _keep_on_standup_shelf(title)
-            ):
+            )
+            allow_adult_off_kids = (
+                current in {"kids_movies", "kids_shows"}
+                and is_adult_rating(rating)
+                and wanted not in {"kids_movies", "kids_shows"}
+            )
+            if not (allow_doc_standup or allow_adult_off_kids):
                 continue
         # Show shelves keep extras, holiday episodes, and documentary/standup
         # clips with the series. Only allow show→show rehomes (kids/anime).
         if current in _SHOW_FAMILY and wanted not in _SHOW_FAMILY:
-            continue
+            # Adult-rated kids_shows leaving kids already cleared above; still
+            # refuse generic show→movie extras.
+            if not (
+                current == "kids_shows"
+                and is_adult_rating(rating)
+                and wanted not in {"kids_movies", "kids_shows"}
+            ):
+                continue
         if copy.kind == "episode" and wanted not in _SHOW_FAMILY:
             continue
         action = _propose_move(copy, current, wanted, buckets, free_of, margin)
@@ -998,12 +1116,14 @@ def _recovery_actions(
     prior_moves: list[dict] | tuple[dict, ...],
     free_of,
     margin: int,
+    ratings_by_path: dict[str, str] | None = None,
 ) -> list[Action]:
     """Undo earlier tidy moves that current policy would refuse.
 
     Yesterday's shows→movies / kids→shows / standup→movies applies left extras
     and specials in the wrong shelf; propose putting them back.
     """
+    ratings_by_path = ratings_by_path or {}
     by_path = {path_key(copy.path): copy for copy in copies}
     # After layout renames, the ledger dest path may no longer exist — find the
     # same filename still sitting in the destination bucket.
@@ -1066,6 +1186,7 @@ def _recovery_actions(
             original_source,
             title,
             copy=copy,
+            content_rating=ratings_by_path.get(path_key(copy.path)),
         ):
             continue
         if from_bucket not in buckets:
@@ -1112,16 +1233,24 @@ def _should_undo_move(
     title: str,
     *,
     copy: Copy | None = None,
+    content_rating: str | None = None,
 ) -> bool:
     if from_bucket == to_bucket:
         return False
     # Never should have left an intentional specialized shelf — except clear
-    # person specials that Plex parked on Documentary (mirrors misplaced).
+    # person specials that Plex parked on Documentary (mirrors misplaced), and
+    # adult-rated titles intentionally evicted from kids shelves.
     if from_bucket in _SPECIALIZED_BUCKETS:
         if (
             from_bucket == "documentary"
             and to_bucket == "standup"
             and _keep_on_standup_shelf(title)
+        ):
+            return False
+        if (
+            from_bucket in {"kids_movies", "kids_shows"}
+            and to_bucket not in {"kids_movies", "kids_shows"}
+            and is_adult_rating(content_rating)
         ):
             return False
         return True
@@ -1848,8 +1977,17 @@ def _plex_known_paths(plex_db: Path | None) -> set[str]:
 
 
 def _plex_genres_by_path(plex_db: Path | None) -> dict[str, set[str]]:
+    """Genre tags only — prefer ``_plex_genres_and_ratings`` for shelf moves."""
+    genres, _ratings = _plex_genres_and_ratings(plex_db)
+    return genres
+
+
+def _plex_genres_and_ratings(
+    plex_db: Path | None,
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Return (genres_by_path, content_rating_by_path) from the Plex DB."""
     if plex_db is None or not plex_db.exists():
-        return {}
+        return {}, {}
     uri = plex_db.resolve().as_posix()
     connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
     try:
@@ -1870,10 +2008,29 @@ def _plex_genres_by_path(plex_db: Path | None) -> dict[str, set[str]]:
             if not file_path or not tag:
                 continue
             by_path.setdefault(path_key(file_path), set()).add(str(tag).lower())
-        return by_path
+        rating_rows = connection.execute(
+            """
+            SELECT mp.file, mi.content_rating
+            FROM media_parts mp
+            JOIN media_items m ON m.id = mp.media_item_id AND m.deleted_at IS NULL
+            JOIN metadata_items mi ON mi.id = m.metadata_item_id AND mi.deleted_at IS NULL
+            WHERE mp.deleted_at IS NULL
+              AND mp.file IS NOT NULL
+              AND mi.content_rating IS NOT NULL
+              AND TRIM(mi.content_rating) != ''
+            """
+        )
+        ratings: dict[str, str] = {}
+        for file_path, rating in rating_rows:
+            if not file_path or not rating:
+                continue
+            key = path_key(file_path)
+            # First non-empty rating wins; paths rarely join multiple items.
+            ratings.setdefault(key, str(rating).strip())
+        return by_path, ratings
     except sqlite3.Error:
-        log.warning("could not read Plex genres", exc_info=True)
-        return {}
+        log.warning("could not read Plex genres/ratings", exc_info=True)
+        return {}, {}
     finally:
         connection.close()
 

@@ -40,6 +40,83 @@ def test_derive_buckets_from_roots(tmp_path):
     assert anime in buckets["anime_shows"]
 
 
+def test_derive_buckets_numbered_kids_movies(tmp_path):
+    """Movies2 / Kids Movies2 must not lose the movie/show word to trailing digits."""
+    kids_movies = tmp_path / "Kids Movies2"
+    kids_shows = tmp_path / "Kids Shows2"
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    for path in (kids_movies, kids_shows, movies, shows):
+        path.mkdir(parents=True)
+    buckets = derive_buckets(
+        [kids_movies, kids_shows, movies, shows],
+        movie_dirs=[movies],
+        show_dirs=[shows],
+    )
+    assert kids_movies in buckets["kids_movies"]
+    assert kids_shows in buckets["kids_shows"]
+    assert movies in buckets["movies"]
+    assert shows in buckets["shows"]
+
+
+def test_classify_kids_uses_content_rating():
+    from plex_queue.tidy import classify_copy
+
+    minecraft = Copy(
+        "movie", "A Minecraft Movie", 2025, None, None, None, 1080, r"D:\x.mkv",
+        ("minecraft",),
+    )
+    # Live-action PG family without drama → kids.
+    assert classify_copy(
+        minecraft, {"family", "action"}, content_rating="PG",
+    ) == "kids_movies"
+    # PG-13 never kids even with family+animation poster vibes.
+    assert classify_copy(
+        minecraft, {"family", "animation"}, content_rating="PG-13",
+    ) == "movies"
+    neverland = Copy(
+        "movie", "Finding Neverland", 2004, None, None, None, 1080, r"D:\y.mkv",
+        ("finding", "neverland"),
+    )
+    assert classify_copy(
+        neverland, {"family", "drama", "biography"}, content_rating="PG",
+    ) == "movies"
+    assert classify_copy(
+        neverland, {"family", "animation"}, content_rating="G",
+    ) == "kids_movies"
+    # Bare G without family/animation stays Movies (Gone with the Wind).
+    classic = Copy(
+        "movie", "Gone with the Wind", 1939, None, None, None, 1080, r"D:\z.mkv",
+        ("gone", "wind"),
+    )
+    assert classify_copy(classic, {"drama", "romance"}, content_rating="G") == "movies"
+    # TV-G alone must not yank cooking shows / sitcoms onto kids_shows.
+    cooking = Copy(
+        "episode",
+        "Meat",
+        None,
+        "Two Fat Ladies",
+        1,
+        2,
+        480,
+        r"D:\Shows\x.mkv",
+        ("two", "fat", "ladies"),
+    )
+    assert classify_copy(cooking, {"food"}, content_rating="TV-G") == "shows"
+    peppa = Copy(
+        "episode",
+        "Muddy Puddles",
+        None,
+        "Peppa Pig",
+        1,
+        1,
+        480,
+        r"D:\Shows\y.mkv",
+        ("peppa", "pig"),
+    )
+    assert classify_copy(peppa, set(), content_rating="TV-Y") == "kids_shows"
+
+
 def test_duplicate_keeps_highest_quality(tmp_path):
     root = tmp_path / "Movies"
     root.mkdir()
@@ -492,6 +569,53 @@ def test_misplaced_kids_movie(tmp_path):
     assert len(actions) == 1
     assert actions[0].kind == "move"
     assert actions[0].bucket == "kids_movies"
+
+
+def test_misplaced_adult_rating_leaves_kids_movies(tmp_path):
+    """PG-13/R on the kids shelf may move to Movies despite specialized trust."""
+    from plex_queue.tidy import _misplaced_actions, _should_undo_move
+
+    movies = tmp_path / "Movies"
+    kids = tmp_path / "Kids Movies"
+    movies.mkdir()
+    kids.mkdir()
+    path = kids / "Kindergarten Cop (1990)" / "Kindergarten Cop.mkv"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"x" * 50)
+    copy = Copy(
+        "movie",
+        "Kindergarten Cop",
+        1990,
+        None,
+        None,
+        None,
+        1080,
+        str(path),
+        ("kindergarten", "cop"),
+    )
+    buckets = derive_buckets([movies, kids], movie_dirs=[movies])
+    actions = _misplaced_actions(
+        [copy],
+        buckets,
+        genres_by_path={path_key(path): {"comedy", "crime"}},
+        free_of=lambda _path: 10 * 1024 ** 3,
+        margin=0,
+        ratings_by_path={path_key(path): "PG-13"},
+    )
+    assert len(actions) == 1
+    assert actions[0].bucket == "movies"
+    # Recovery must not bounce adult evictions back onto kids.
+    assert (
+        _should_undo_move(
+            "kids_movies",
+            "movies",
+            str(path),
+            "Kindergarten Cop",
+            copy=copy,
+            content_rating="PG-13",
+        )
+        is False
+    )
 
 
 def test_misplaced_does_not_leave_specialized_shelves(tmp_path):
