@@ -176,6 +176,52 @@ class Ledger:
             states[digest] = current
             self._dirty = True
 
+    def _orphan_path(self) -> Path:
+        return self.path.with_name("orphan-adds.json")
+
+    def note_orphan(self, info_hash: str, user_id: int) -> None:
+        """Remember who added a torrent when the main ledger write failed.
+
+        Kept in a separate file so a failed ``imports.json`` write can still
+        count toward that person's active cap after a restart.
+        """
+        with self._lock:
+            path = self._orphan_path()
+            data = read_signed_json(path, self._secret, label="orphan adds")
+            adds = {
+                str(key).lower(): int(value)
+                for key, value in dict(data.get("adds") or {}).items()
+            }
+            adds[info_hash.lower()] = int(user_id)
+            write_signed_json(path, {"adds": adds}, self._secret)
+
+    def clear_orphan(self, info_hash: str) -> None:
+        with self._lock:
+            path = self._orphan_path()
+            if not path.exists():
+                return
+            data = read_signed_json(path, self._secret, label="orphan adds")
+            adds = {
+                str(key).lower(): int(value)
+                for key, value in dict(data.get("adds") or {}).items()
+            }
+            if info_hash.lower() not in adds:
+                return
+            adds.pop(info_hash.lower(), None)
+            write_signed_json(path, {"adds": adds}, self._secret)
+
+    def orphans_for(self, user_id: int) -> set[str]:
+        with self._lock:
+            path = self._orphan_path()
+            if not path.exists():
+                return set()
+            data = read_signed_json(path, self._secret, label="orphan adds")
+            return {
+                str(key).lower()
+                for key, value in dict(data.get("adds") or {}).items()
+                if int(value) == int(user_id)
+            }
+
     def flush(self) -> None:
         with self._lock:
             self._flush_unlocked()

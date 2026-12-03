@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Mixed show+movie packs (for example a complete series plus the theatrical movie) split on import: episodes go to the show shelf, bundled movie files go to the movie shelf.
 - Hourly request budget is spent only when a request actually adds a torrent to Deluge (once per request). Titles already on Plex and lookups that add nothing no longer count. A separate loose `telegram.guest_lookup_limit` guards against lookup floods.
 - `telegram.guest_max_active` now counts only the requesting guest's own unfinished torrents (recorded as `requested_by` in the signed ledger), so a long owner queue no longer blocks guests. Torrents added before this change have no recorded requester and count for nobody.
 - `guest_max_active: 0` now really disables the cap (an explicit `0` used to fall back to 3).

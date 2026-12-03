@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from plex_queue.bot import Limiter
+from plex_queue.errors import redact_paths
 from plex_queue.config import load_config
 from plex_queue.ledger import Ledger
 from plex_queue.library import Library
@@ -318,13 +319,11 @@ def test_a_ledger_failure_after_a_real_add_keeps_the_slot_spent(tmp_path):
 
     ledger.remember = broken
     spent = _Budget(ALICE, 2)
-    try:
-        service.request(
-            "Example Story", kind="movie", as_guest=True, user_id=ALICE,
-            budget=spent.budget,
-        )
-    except OSError:
-        pass
+    text = service.request(
+        "Example Story", kind="movie", as_guest=True, user_id=ALICE,
+        budget=spent.budget,
+    )
+    assert "queued" in text.lower()
     assert len(deluge.added) == 1  # Deluge really has it
     assert spent.left == 1  # so the hour still pays for it
 
@@ -396,6 +395,161 @@ def test_limiter_available_does_not_record_a_hit():
     assert limiter.allow(7, 2)
     assert limiter.available(7, 2) == 0
     assert not limiter.allow(7, 2)
+
+
+class _Access:
+    def __init__(self, owner):
+        self.owner_id = owner
+
+    def is_owner(self, user_id):
+        return self.owner_id != 0 and int(user_id) == int(self.owner_id)
+
+
+def test_guest_add_tells_the_owner_it_is_new(tmp_path):
+    notes = []
+    service, _ledger = _service(tmp_path, _Deluge(), [_hit("Example Story", "b")])
+    service.access = _Access(OWNER)
+    service.on_guest_add = notes.append
+    text = service.request(
+        "Example Story", kind="movie", as_guest=True, user_id=ALICE,
+        requester_name="iris",
+    )
+    assert "queued" in text.lower()
+    assert notes == ["iris requested Example Story.\nNew — not in the library."]
+
+
+def test_guest_upgrade_tells_the_owner_it_replaces_a_lower_copy(tmp_path):
+    notes = []
+    old = Copy(
+        "movie", "Example Story", 2019, None, None, None, 720,
+        "old.mkv", ("example", "story"),
+    )
+    service, _ledger = _service(
+        tmp_path, _Deluge(), [_hit("Example Story", "b")], copies=[old],
+    )
+    service.access = _Access(OWNER)
+    service.on_guest_add = notes.append
+    text = service.request(
+        "Example Story", kind="movie", as_guest=True, user_id=BOB,
+        requester_name="Bob",
+    )
+    assert "720" in text or "upgrade" in text.lower() or "queued" in text.lower()
+    assert notes == ["Bob requested Example Story.\nReplacing a 720p copy."]
+
+
+def test_owner_add_and_already_owned_do_not_ping(tmp_path):
+    notes = []
+    service, _ledger = _service(tmp_path, _Deluge(), [_hit("Example Story", "b")])
+    service.access = _Access(OWNER)
+    service.on_guest_add = notes.append
+    service.request(
+        "Example Story", kind="movie", user_id=OWNER, requester_name="Anthony",
+    )
+    owned = Copy(
+        "movie", "Other Story", 2019, None, None, None, 1080,
+        "have.mkv", ("other", "story"),
+    )
+    service.library.copies = [owned]
+    service.request(
+        "Other Story", kind="movie", as_guest=True, user_id=ALICE,
+        requester_name="iris",
+    )
+    assert notes == []
+
+
+def test_guest_ping_redacts_a_path_in_the_name(tmp_path):
+    notes = []
+    service, _ledger = _service(tmp_path, _Deluge(), [_hit("Example Story", "d")])
+    service.access = _Access(OWNER)
+    service.on_guest_add = notes.append
+    service.request(
+        "Example Story", kind="movie", as_guest=True, user_id=ALICE,
+        requester_name=r"iris D:\Movies\secret",
+    )
+    assert notes
+    assert "D:\\" not in notes[0]
+    assert "[path]" in notes[0]
+
+
+def test_redact_paths_covers_windows_and_linux_library_mounts():
+    assert "D:\\" not in redact_paths(r"D:\Movies\Example")
+    assert "C:/" not in redact_paths("C:/Users/secret")
+    assert "[path]" in redact_paths("C:/Users/secret")
+    assert redact_paths("see /mnt/shows/Bob") == "see [path]"
+    assert redact_paths("see /media/tv/Bob") == "see [path]"
+    assert redact_paths("/Volumes/Media/Bob") == "[path]"
+
+
+def test_failed_ledger_write_is_recorded_on_the_next_look(tmp_path):
+    deluge = _Deluge()
+    service, ledger = _service(
+        tmp_path, deluge, [_hit("Example Story", "b")], max_active=1,
+    )
+    original = ledger.remember
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    ledger.remember = boom
+    text = service.request("Example Story", kind="movie", as_guest=True, user_id=ALICE)
+    assert "queued" in text.lower()
+    ledger.remember = original
+    service.request("Example Story", kind="movie", as_guest=True, user_id=ALICE)
+    digest = "b" * 40
+    assert ledger.state(digest)["requested_by"] == ALICE
+    service._orphan_adds.clear()
+    assert service.guest_active_count(user_id=ALICE) == 1
+
+
+def test_failed_ledger_write_still_counts_toward_the_guest_cap(tmp_path):
+    deluge = _Deluge()
+    hits = {
+        "example": [_hit("Example Story", "b")],
+        "other": [_hit("Other Story", "c")],
+    }
+
+    class Search:
+        def search(self, query, match_as=None):
+            key = "other" if "other" in query.lower() else "example"
+            return list(hits[key])
+
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = []
+    ledger = Ledger(tmp_path / "imports.json")
+    service = Service(
+        library, Search(), deluge, ledger=ledger, guest_max_active=1,
+    )
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    ledger.remember = boom
+    text = service.request("Example Story", kind="movie", as_guest=True, user_id=ALICE)
+    assert "queued" in text.lower()
+    assert len(deluge.added) == 1
+    service._orphan_adds.clear()
+    fresh = Service(
+        library, Search(), deluge, ledger=ledger, guest_max_active=1,
+    )
+    assert fresh.guest_active_count(user_id=ALICE) == 1
+    text = service.request("Other Story", kind="movie", as_guest=True, user_id=ALICE)
+    assert "guest limit" in text.lower()
+    assert len(deluge.added) == 1
+
+
+def test_guest_add_notification_failure_still_queues(tmp_path):
+    def boom(_text):
+        raise RuntimeError("Telegram notify failed: URLError")
+
+    service, _ledger = _service(tmp_path, _Deluge(), [_hit("Example Story", "c")])
+    service.access = _Access(OWNER)
+    service.on_guest_add = boom
+    text = service.request(
+        "Example Story", kind="movie", as_guest=True, user_id=ALICE,
+        requester_name="iris\nnot a second line",
+    )
+    assert "queued" in text.lower()
 
 
 def test_config_zero_disables_the_active_cap_and_blank_uses_defaults(tmp_path):

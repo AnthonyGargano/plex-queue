@@ -11,6 +11,7 @@ from plex_queue.titles import (
     IMDB_URL,
     KIND_BEFORE_SEASON,
     LEADING_KIND,
+    RESOLUTION_NUMBERS,
     SEASON_EP,
     SEASON_ONLY,
     SEASON_WORD,
@@ -30,7 +31,13 @@ from plex_queue.titles import (
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts"}
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt"}
 SPECIAL = ("kid", "anime", "christmas", "documentar", "standup", "workout", "pwnage")
-
+# Folder names that never name a bundled theatrical movie inside a show pack.
+_GENERIC_PACK_DIR = re.compile(
+    r"^(?:series|seasons?|season\s*\d+|s\d{1,2}|extras?|bonus|featurettes?|"
+    r"samples?|subs?|subtitles?|proof|screens?)$",
+    re.IGNORECASE,
+)
+_MOVIE_WORD = re.compile(r"\b(?:movies?|films?)\b", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class RemoteFile:
@@ -254,6 +261,114 @@ def video_destination(label: Label, relative: str, root: Path) -> Path | None:
     return root / folder / f"Season {season:02d}" / filename
 
 
+def is_bundled_movie(relative: str) -> bool:
+    """True when a path inside a show pack looks like a theatrical movie file.
+
+    Conservative: needs a movie/film word and no season/episode markers, so a
+    random special episode is not yanked onto the movie shelf.
+    """
+    text = relative.replace("\\", "/").replace("/", " ")
+    parsed = parse_request(text)
+    if parsed.season is not None or parsed.episode is not None:
+        return False
+    return bool(_MOVIE_WORD.search(text))
+
+
+def bundled_movie_label(relative: str) -> Label:
+    """Build a movie Label from a bundled theatrical file path."""
+    path = Path(relative.replace("\\", "/"))
+    candidates: list[str] = []
+    for part in reversed(path.parts[:-1]):
+        if _GENERIC_PACK_DIR.match(part.strip()):
+            continue
+        candidates.append(part)
+        break
+    candidates.append(path.stem)
+    for raw in candidates:
+        years = YEAR.findall(raw)
+        year = int(years[-1]) if years else None
+        work = re.sub(r"[._]+", " ", raw)
+        work = YEAR.sub(" ", work)
+        work = re.sub(r"\[[^\]]*\]", " ", work)
+        work = re.sub(r"\{[^}]*\}", " ", work)
+        kept = []
+        for word in work.split():
+            token = word.strip(" -()")
+            if not token:
+                continue
+            lower = token.lower()
+            if lower in TAGS or lower in RESOLUTION_NUMBERS:
+                continue
+            kept.append(token)
+        title = re.sub(r"\s+", " ", " ".join(kept)).strip(" -")
+        if title:
+            return Label("movie", title, year)
+    return Label("movie", safe_name(path.stem), None)
+
+
+def pack_file_groups(
+    download: Download,
+    label: Label,
+) -> list[tuple[Label, tuple[RemoteFile, ...]]]:
+    """Split a show pack into episode + bundled-movie groups when both exist.
+
+    Pure show or pure movie torrents stay one group with the original label.
+    Subtitle sidecars stay with the video stem they match.
+    """
+    if label.kind != "show":
+        return [(label, download.files)]
+
+    videos: list[RemoteFile] = []
+    subtitles: list[RemoteFile] = []
+    for item in download.files:
+        if _extra(item.path):
+            continue
+        if safe_relative(item.path) is None:
+            # plan() will report the escape; keep one group so that path runs.
+            return [(label, download.files)]
+        suffix = Path(item.path).suffix.lower()
+        if suffix in VIDEO_EXTENSIONS:
+            videos.append(item)
+        elif suffix in SUBTITLE_EXTENSIONS:
+            subtitles.append(item)
+
+    movie_videos = [item for item in videos if is_bundled_movie(item.path)]
+    episode_videos = [item for item in videos if not is_bundled_movie(item.path)]
+    if not movie_videos or not episode_videos:
+        return [(label, download.files)]
+
+    grouped: list[tuple[Label, list[RemoteFile]]] = [(label, list(episode_videos))]
+    movies_by_key: dict[tuple[str, int | None], tuple[Label, list[RemoteFile]]] = {}
+    for item in movie_videos:
+        movie_label = bundled_movie_label(item.path)
+        key = (movie_label.title.casefold(), movie_label.year)
+        if key not in movies_by_key:
+            movies_by_key[key] = (movie_label, [])
+        movies_by_key[key][1].append(item)
+    grouped.extend(movies_by_key.values())
+
+    video_stems: list[tuple[str, int]] = []
+    for index, (_group_label, items) in enumerate(grouped):
+        for item in items:
+            video_stems.append((Path(item.path).stem.lower(), index))
+    for sub in subtitles:
+        sub_stem = Path(sub.path).stem.lower()
+        index = next(
+            (
+                owner
+                for video_stem, owner in video_stems
+                if sub_stem == video_stem or sub_stem.startswith(video_stem + ".")
+            ),
+            None,
+        )
+        # Pack-level sidecars without a matching stem follow the show group.
+        if index is None:
+            index = 0
+        grouped[index][1].append(sub)
+
+    return [(group_label, tuple(items)) for group_label, items in grouped]
+
+
 DEFAULT_DOWNLOAD_ROOTS = ("/home/ttt/Downloads",)
 
 
@@ -262,11 +377,13 @@ def plan(
     label: Label,
     root: Path,
     download_roots: tuple[str, ...] | list[str] | None = None,
+    files: tuple[RemoteFile, ...] | list[RemoteFile] | None = None,
 ) -> tuple[list[CopyJob], str | None]:
     roots = tuple(download_roots) if download_roots is not None else DEFAULT_DOWNLOAD_ROOTS
     videos = []
     subtitles = []
-    for item in download.files:
+    source = download.files if files is None else files
+    for item in source:
         if _extra(item.path):
             continue
         if safe_relative(item.path) is None:
@@ -318,7 +435,6 @@ def plan(
         if not confined(job.local, root):
             return [], f"Refusing to write outside {root}."
     return jobs, None
-
 
 def safe_save_path(save_path: str, allowed_roots: tuple[str, ...] | list[str] | None = None) -> str | None:
     """Absolute download folder that cannot climb with .. segments."""

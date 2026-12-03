@@ -17,6 +17,7 @@ from plex_queue.place import (
     common_parent,
     confined,
     gb,
+    pack_file_groups,
     parse_finished,
     plan,
     survey,
@@ -142,10 +143,15 @@ class Importer:
         scan_dirs: list[Path] = []
         for info_hash, state in self.ledger.states().items():
             status = state.get("status")
-            dest = state.get("dest")
-            if dest and status in {"copied", "imported"} and not state.get("scanned"):
-                scan_dirs.append(Path(dest))
-            if status == "copied" and dest:
+            dests = _ledger_dests(state)
+            if (
+                dests
+                and status in {"copied", "imported", "waiting_space"}
+                and not state.get("scanned")
+            ):
+                scan_dirs.extend(Path(path) for path in dests)
+            if status == "copied" and dests:
+                dest = dests[0]
                 if info_hash in hashes:
                     sibling_notes = clear_boost_siblings(
                         self.ledger, self.deluge, info_hash,
@@ -158,12 +164,13 @@ class Importer:
                             "copied",
                             f"Still removing the VM copy of {dest}: {public_error(exc)}",
                             dest=dest,
+                            dests=dests,
                         )
                         if note:
                             notes.append(note)
                         notes.extend(sibling_notes)
                         continue
-                    self.ledger.mark(info_hash, status="imported", dest=dest)
+                    self.ledger.mark(info_hash, status="imported", dest=dest, dests=dests)
                     notes.append(f"Removed the VM copy. Files are in {dest}.")
                     notes.extend(sibling_notes)
                 else:
@@ -171,13 +178,14 @@ class Importer:
                     sibling_notes = clear_boost_siblings(
                         self.ledger, self.deluge, info_hash,
                     )
-                    self.ledger.mark(info_hash, status="imported", dest=dest)
+                    self.ledger.mark(info_hash, status="imported", dest=dest, dests=dests)
                     note = self._once(
                         info_hash,
                         "imported",
                         f"Files are in {dest}. The torrent is gone from Deluge; "
                         "any leftover files on the VM were not removed by me.",
                         dest=dest,
+                        dests=dests,
                     )
                     if note:
                         notes.append(note)
@@ -197,14 +205,16 @@ class Importer:
                 except OSError:
                     continue
             for info_hash, state in self.ledger.states().items():
-                dest = state.get("dest")
-                if not dest or state.get("scanned"):
+                dests = _ledger_dests(state)
+                if not dests or state.get("scanned"):
                     continue
                 try:
-                    if Path(dest).resolve() in refreshed_roots:
-                        self.ledger.mark(info_hash, scanned=True)
+                    resolved = [Path(path).resolve() for path in dests]
                 except OSError:
                     continue
+                # Mixed packs store every shelf; only mark scanned when all refreshed.
+                if resolved and all(path in refreshed_roots for path in resolved):
+                    self.ledger.mark(info_hash, scanned=True)
             if self.library is not None:
                 # Fold new files into the index; avoid a full multi-drive walk.
                 self.library.note_files(scan_dirs)
@@ -236,10 +246,12 @@ class Importer:
     def _one(self, download) -> tuple[str | None, list[Path]]:
         state = self.ledger.state(download.hash) or {}
         if state.get("status") == "imported":
-            return None, []
+            # Files were copied earlier, but the finished torrent is still in
+            # Deluge. /import used to treat that as nothing to do.
+            return self._retire_imported(download), []
         if state.get("status") == "copied" and state.get("dest"):
             # Still waiting on VM remove; only re-queue a Plex scan if the last one failed.
-            folders = [] if state.get("scanned") else [Path(state["dest"])]
+            folders = [] if state.get("scanned") else [Path(path) for path in _ledger_dests(state)]
             return None, folders
         label = self.ledger.label(download.hash)
         if label is None:
@@ -253,59 +265,121 @@ class Importer:
             ), []
         from plex_queue.tidy import import_dirs
 
-        roots, place_name = import_dirs(
-            label,
-            download.name,
-            movie_dirs=self.movie_dirs,
-            show_dirs=self.show_dirs,
-            buckets=self.buckets,
-            library=self.library,
-            replace_path=state.get("replace_path"),
-        )
-        if not roots:
-            return self._once(download.hash, "needs_detail", f"No {label.kind} folders are configured."), []
-        probe_root = Path(roots[0])
-        jobs, problem = plan(download, label, probe_root, self.download_roots)
-        if problem:
-            return self._once(download.hash, "needs_detail", problem), []
-        needed = sum(job.size for job in jobs)
-        report = survey(roots, needed, self.margin, self.free_of)
-        if report.root is None:
-            listed = "\n".join(report.lines)
+        groups = pack_file_groups(download, label)
+        prepared: list[tuple[Label, Path, list, str]] = []
+        deferred_space: list[str] = []
+        for group_label, group_files in groups:
+            # replace_path only applies to the original (show/movie) label group.
+            replace = state.get("replace_path") if group_label == label else None
+            roots, place_name = import_dirs(
+                group_label,
+                download.name,
+                movie_dirs=self.movie_dirs,
+                show_dirs=self.show_dirs,
+                buckets=self.buckets,
+                library=self.library,
+                replace_path=replace,
+            )
+            if not roots:
+                return self._once(
+                    download.hash,
+                    "needs_detail",
+                    f"No {group_label.kind} folders are configured.",
+                ), []
+            probe_root = Path(roots[0])
+            jobs, problem = plan(
+                download, group_label, probe_root, self.download_roots, files=group_files,
+            )
+            if problem:
+                return self._once(download.hash, "needs_detail", problem), []
+            needed = sum(job.size for job in jobs)
+            report = survey(roots, needed, self.margin, self.free_of)
+            if report.root is None:
+                listed = "\n".join(report.lines)
+                deferred_space.append(
+                    f"{group_label.title} is ready ({gb(needed)}). "
+                    f"No {place_name} drive has room for it with {gb(self.margin)} left over.\n"
+                    f"{listed}"
+                )
+                continue
+            if report.root != probe_root:
+                jobs, problem = plan(
+                    download, group_label, report.root, self.download_roots, files=group_files,
+                )
+                if problem or not jobs:
+                    return self._once(
+                        download.hash, "needs_detail", problem or "Nothing to copy.",
+                    ), []
+            elif not jobs:
+                return self._once(download.hash, "needs_detail", "Nothing to copy."), []
+            prepared.append((group_label, report.root, jobs, place_name))
+
+        if not prepared:
+            space_note = "\n\n".join(deferred_space) if deferred_space else "Nothing to copy."
             return self._once(
                 download.hash,
                 "waiting_space",
-                f"{label.title} is ready ({gb(needed)}). "
-                f"No {place_name} drive has room for it with {gb(self.margin)} left over.\n"
-                f"{listed}\nLeft it on the VM.",
+                f"{space_note}\nLeft it on the VM.",
             ), []
-        if report.root != probe_root:
-            jobs, problem = plan(download, label, report.root, self.download_roots)
-            if problem or not jobs:
-                return self._once(download.hash, "needs_detail", problem or "Nothing to copy."), []
-        elif not jobs:
-            return self._once(download.hash, "needs_detail", "Nothing to copy."), []
+
+        all_jobs = []
+        dest_bits: list[tuple[Label, str]] = []
+        scan_folders: list[Path] = []
         try:
-            for job in jobs:
-                self._place(job, report.root)
+            for group_label, group_root, jobs, _place_name in prepared:
+                for job in jobs:
+                    self._place(job, group_root)
+                all_jobs.extend(jobs)
+                dest = str(common_parent([job.local.parent for job in jobs]))
+                dest_bits.append((group_label, dest))
+                scan_folders.append(Path(dest))
         except (TransferError, OSError) as exc:
+            # Scan whatever already landed so a mid-pack failure is not invisible to Plex.
             return self._once(
                 download.hash, "failed",
                 f"Could not copy {label.title}: {public_error(exc)}",
-            ), []
-        dest = str(common_parent([job.local.parent for job in jobs]))
-        upgrade_fields = self._upgrade_fields(download.hash, jobs)
+            ), list(scan_folders)
+
+        dest = dest_bits[0][1]
+        dests = [group_dest for _group_label, group_dest in dest_bits]
+        upgrade_fields = self._upgrade_fields(download.hash, all_jobs)
         upgrade_note = self._upgrade_owner_note(download.hash, label.title, upgrade_fields)
+        moved_lines = [
+            f"Moved {group_label.title} to {group_dest}."
+            for group_label, group_dest in dest_bits
+        ]
+        # Mixed pack: some shelves fit, others do not. Keep the torrent so the
+        # remaining group can import on a later cycle (already-copied files skip).
+        if deferred_space:
+            text = "\n".join(moved_lines)
+            text = f"{text}\n" + "\n\n".join(deferred_space)
+            text = f"{text}\nLeft the rest on the VM."
+            if upgrade_note:
+                text = f"{text}\n{upgrade_note}"
+            return self._once(
+                download.hash,
+                "waiting_space",
+                text,
+                dest=dest,
+                dests=dests,
+                scanned=False,
+                **upgrade_fields,
+            ), scan_folders
+
         self.ledger.mark(
-            download.hash, status="copied", dest=dest, scanned=False, **upgrade_fields,
+            download.hash,
+            status="copied",
+            dest=dest,
+            dests=dests,
+            scanned=False,
+            **upgrade_fields,
         )
         sibling_notes = clear_boost_siblings(self.ledger, self.deluge, download.hash)
         try:
             self.deluge.remove_hash(download.hash)
         except Exception as exc:
-            text = (
-                f"Copied {label.title} to {dest}, and it's still on the VM: {public_error(exc)}"
-            )
+            text = "\n".join(moved_lines)
+            text = f"{text}\nCopied, and it's still on the VM: {public_error(exc)}"
             if upgrade_note:
                 text = f"{text}\n{upgrade_note}"
             if sibling_notes:
@@ -315,18 +389,49 @@ class Importer:
                 "copied",
                 text,
                 dest=dest,
+                dests=dests,
                 scanned=False,
                 **upgrade_fields,
-            ), [Path(dest)]
+            ), scan_folders
         self.ledger.mark(
-            download.hash, status="imported", dest=dest, scanned=False, **upgrade_fields,
+            download.hash,
+            status="imported",
+            dest=dest,
+            dests=dests,
+            scanned=False,
+            **upgrade_fields,
         )
-        moved = f"Moved {label.title} to {dest}.\nRemoved the copy on the VM."
+        moved = "\n".join(moved_lines) + "\nRemoved the copy on the VM."
         if upgrade_note:
             moved = f"{moved}\n{upgrade_note}"
         if sibling_notes:
             moved = f"{moved}\n" + "\n".join(sibling_notes)
-        return moved, [Path(dest)]
+        return moved, scan_folders
+
+    def _retire_imported(self, download) -> str | None:
+        """Remove a finished torrent whose files are already in the library."""
+        state = self.ledger.state(download.hash) or {}
+        label = self.ledger.label(download.hash)
+        title = label.title if label else download.name
+        title = str(title or download.name).strip().rstrip(",")
+        if label and label.kind == "show" and label.season:
+            title = f"{title} S{int(label.season):02d}"
+            if label.episode:
+                title = f"{title}E{int(label.episode):02d}"
+        try:
+            self.deluge.remove_hash(download.hash)
+        except Exception as exc:
+            return self._once(
+                download.hash,
+                "imported",
+                f"{title} is already in the library, but I could not remove the "
+                f"finished copy from Deluge: {public_error(exc)}",
+            )
+        return self._once(
+            download.hash,
+            "imported",
+            f"{title} is already in the library. Removed the finished copy from Deluge.",
+        )
 
     def _place(self, job, root: Path) -> None:
         if not confined(job.local, root):
@@ -626,6 +731,17 @@ class Importer:
             self.notify("\n\n".join(notes))
         except Exception as exc:
             log.warning("owner notification failed: %s", type(exc).__name__)
+
+
+def _ledger_dests(state: dict) -> list[str]:
+    """Library folders recorded for one import (mixed packs may have several)."""
+    raw = state.get("dests")
+    if isinstance(raw, list):
+        found = [str(item).strip() for item in raw if str(item).strip()]
+        if found:
+            return found
+    dest = str(state.get("dest") or "").strip()
+    return [dest] if dest else []
 
 
 def _refuse_planted_path(path: Path) -> None:

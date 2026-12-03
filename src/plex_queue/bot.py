@@ -83,7 +83,8 @@ OWNER_HELP = """\
 /tidy skip <id>  dismiss a proposal
 Renames only strip movie release-junk folders; sample before renames all.
 /import  run one import cycle now (copy finished downloads, scan Plex)
-/boost  add an alternate magnet for titles stuck at 0% with no download
+/boost  add one alternate magnet for a title stuck at 0% with no download
+When someone else queues a title, you get a message here: new, or replacing a lower-quality copy.
 /allow <id>  let someone request titles
 /deny <id>
 /users  who is allowed
@@ -162,6 +163,18 @@ def build_application(
     def user_id(update: Update) -> int | None:
         user = update.effective_user
         return user.id if user else None
+
+    def _person_name(update: Update) -> str:
+        user = update.effective_user
+        if user is None:
+            return ""
+        parts = [user.first_name or "", user.last_name or ""]
+        name = " ".join(part for part in parts if part).strip()
+        username = user.username
+        if username:
+            handle = f"@{username}"
+            return f"{name} ({handle})" if name else handle
+        return name
 
     async def reply(update: Update, text: str, markup=None) -> None:
         message = update.effective_message
@@ -570,6 +583,7 @@ def build_application(
         result = await _work(
             lambda: service.request(
                 query, kind=kind, as_guest=not is_owner, user_id=uid, budget=budget,
+                requester_name=_person_name(update),
             )
         )
         if isinstance(result, Clarify):

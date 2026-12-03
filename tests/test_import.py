@@ -12,10 +12,13 @@ from plex_queue.place import (
     Download,
     Label,
     RemoteFile,
+    bundled_movie_label,
     cleaned_title,
     confined,
     general_dirs,
+    is_bundled_movie,
     is_complete,
+    pack_file_groups,
     parse_finished,
     plan,
     remote_join,
@@ -144,6 +147,204 @@ def test_a_season_pack_lands_under_the_show_not_show_s01(tmp_path):
         tmp_path / "Example Show" / "Season 01" / "Example.Show.S01E01.mkv",
         tmp_path / "Example Show" / "Season 01" / "Example.Show.S01E02.mkv",
     ]
+
+
+def test_bundled_movie_detection_needs_movie_word_without_season():
+    movie = "The Bob's Burgers Movie (2022)/The Bob's Burgers Movie (2022).mkv"
+    assert is_bundled_movie(movie)
+    assert not is_bundled_movie("Series/Season 1/S01E01.mkv")
+    assert not is_bundled_movie("Specials/Holiday Special.mkv")
+    label = bundled_movie_label(movie)
+    assert label.kind == "movie"
+    assert label.year == 2022
+    assert "Movie" in label.title
+    assert "Burgers" in label.title
+
+
+def test_pack_file_groups_splits_show_and_bundled_movie():
+    download = Download(
+        "d" * 40,
+        "Bobs Burgers S01-S14 Complete + Movie",
+        "/home/ttt/Downloads",
+        (
+            RemoteFile(
+                "Pack/The Bob's Burgers Movie (2022)/The Bob's Burgers Movie (2022).mkv",
+                20,
+            ),
+            RemoteFile("Pack/Series/Season 1/S01E01.mkv", 5),
+            RemoteFile("Pack/Series/Season 10/S10E01.mkv", 6),
+            RemoteFile(
+                "Pack/The Bob's Burgers Movie (2022)/The Bob's Burgers Movie (2022).en.srt",
+                1,
+            ),
+        ),
+    )
+    groups = pack_file_groups(download, Label("show", "Bobs burgers", season=1))
+    assert len(groups) == 2
+    show_label, show_files = groups[0]
+    movie_label, movie_files = groups[1]
+    assert show_label.kind == "show"
+    assert {item.path for item in show_files} == {
+        "Pack/Series/Season 1/S01E01.mkv",
+        "Pack/Series/Season 10/S10E01.mkv",
+    }
+    assert movie_label.kind == "movie"
+    assert movie_label.year == 2022
+    assert {Path(item.path).suffix for item in movie_files} == {".mkv", ".srt"}
+
+
+def test_pack_file_groups_keeps_pure_show_together():
+    download = Download("d" * 40, "Example.Show.S01", "/home/ttt/Downloads", (
+        RemoteFile("Example.Show.S01E01.mkv", 4),
+        RemoteFile("Example.Show.S01E02.mkv", 5),
+    ))
+    groups = pack_file_groups(download, Label("show", "Example Show", season=1))
+    assert len(groups) == 1
+    assert groups[0][0].kind == "show"
+
+
+def test_import_splits_mixed_show_and_movie_pack(tmp_path):
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    movies.mkdir()
+    shows.mkdir()
+    digest = "cd" * 20
+    movie_rel = "Pack/The Bob's Burgers Movie (2022)/The Bob's Burgers Movie (2022).mkv"
+    ep_rel = "Pack/Series/Season 10/S10E01.mkv"
+    download = Download(
+        digest,
+        "Bobs Burgers S01-S14 Complete + Movie",
+        "/home/ttt/Downloads",
+        (RemoteFile(movie_rel, 5), RemoteFile(ep_rel, 4)),
+    )
+    transport = _Transport({
+        f"/home/ttt/Downloads/{movie_rel}": b"movie",
+        f"/home/ttt/Downloads/{ep_rel}": b"ep10",
+    })
+    plex = _Plex()
+    importer = _importer(
+        tmp_path, _Deluge([download], {digest}), transport, plex,
+        [movies], None, free=100 * 1024 ** 3,
+    )
+    importer.show_dirs = [shows]
+    importer.movie_dirs = [movies]
+    importer.ledger.remember(digest, Label("show", "Bobs burgers", season=1))
+    notes = importer.cycle(notify=False)
+    assert (shows / "Bobs burgers" / "Season 10" / "S10E01.mkv").read_bytes() == b"ep10"
+    movie_dir = movies / "The Bob's Burgers Movie (2022)"
+    assert (movie_dir / "The Bob's Burgers Movie (2022).mkv").read_bytes() == b"movie"
+    assert not (shows / "Bobs burgers" / "Season 01" / "The Bob's Burgers Movie (2022).mkv").exists()
+    assert digest in importer.deluge.removed
+    joined = "\n".join(notes)
+    assert "Bobs burgers" in joined
+    assert "Movie" in joined
+    scanned = {Path(path) for path in plex.dirs}
+    assert movie_dir in scanned
+    assert any(
+        path == shows / "Bobs burgers" / "Season 10"
+        or shows / "Bobs burgers" in path.parents
+        for path in scanned
+    )
+    state = importer.ledger.state(digest)
+    assert state is not None
+    assert state["dest"] == str(shows / "Bobs burgers" / "Season 10")
+    assert str(movie_dir) in state["dests"]
+    assert state["scanned"] is True
+
+
+def test_mixed_pack_imports_show_when_movie_drive_is_full(tmp_path):
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    movies.mkdir()
+    shows.mkdir()
+    digest = "cf" * 20
+    movie_rel = "Pack/The Example Movie (2019)/The Example Movie (2019).mkv"
+    ep_rel = "Pack/Series/Season 01/S01E01.mkv"
+    download = Download(
+        digest,
+        "Example Show Complete + Movie",
+        "/home/ttt/Downloads",
+        (RemoteFile(movie_rel, 50), RemoteFile(ep_rel, 4)),
+    )
+    transport = _Transport({
+        f"/home/ttt/Downloads/{movie_rel}": b"movie",
+        f"/home/ttt/Downloads/{ep_rel}": b"ep01",
+    })
+    free = {
+        movies: 10,  # too small for the movie + margin
+        shows: 100 * 1024 ** 3,
+    }
+    importer = _importer(
+        tmp_path, _Deluge([download], {digest}), transport, _Plex(),
+        [movies], None, free=0,
+    )
+    importer.show_dirs = [shows]
+    importer.movie_dirs = [movies]
+    importer.free_of = lambda path: free[Path(path)]
+    importer.ledger.remember(digest, Label("show", "Example Show", season=1))
+    notes = importer.cycle(notify=False)
+    assert (shows / "Example Show" / "Season 01" / "S01E01.mkv").read_bytes() == b"ep01"
+    assert not (movies / "The Example Movie (2019)").exists()
+    assert digest not in importer.deluge.removed
+    state = importer.ledger.state(digest)
+    assert state["status"] == "waiting_space"
+    assert any("Left the rest on the VM" in note for note in notes)
+
+
+def test_mixed_pack_copied_retries_every_dest_scan(tmp_path):
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    movies.mkdir()
+    shows.mkdir()
+    digest = "ce" * 20
+    movie_rel = "Pack/The Example Movie (2019)/The Example Movie (2019).mkv"
+    ep_rel = "Pack/Series/Season 01/S01E01.mkv"
+    download = Download(
+        digest,
+        "Example Show Complete + Movie",
+        "/home/ttt/Downloads",
+        (RemoteFile(movie_rel, 5), RemoteFile(ep_rel, 4)),
+    )
+    transport = _Transport({
+        f"/home/ttt/Downloads/{movie_rel}": b"movie",
+        f"/home/ttt/Downloads/{ep_rel}": b"ep01",
+    })
+
+    class Deluge(_Deluge):
+        def remove_hash(self, info_hash):
+            raise RuntimeError("still seeding")
+
+    class PartialPlex:
+        def __init__(self):
+            self.dirs = []
+            self.calls = 0
+
+        def refresh_dirs(self, directories):
+            self.calls += 1
+            self.dirs = list(directories)
+            # First cycle: only the show shelf refreshes; movie is skipped.
+            if self.calls == 1:
+                show_only = [path for path in directories if "Shows4" in str(path)]
+                notes = [f"Asked Plex to scan {path}." for path in show_only]
+                return notes, show_only
+            notes = [f"Asked Plex to scan {path}." for path in directories]
+            return notes, list(directories)
+
+    plex = PartialPlex()
+    importer = _importer(
+        tmp_path, Deluge([download], {digest}), transport, plex,
+        [movies], None, free=100 * 1024 ** 3,
+    )
+    importer.show_dirs = [shows]
+    importer.movie_dirs = [movies]
+    importer.ledger.remember(digest, Label("show", "Example Show", season=1))
+    importer.cycle(notify=False)
+    state = importer.ledger.state(digest)
+    assert state["status"] == "copied"
+    assert state["scanned"] is not True
+    assert len(state["dests"]) == 2
+    importer.cycle(notify=False)
+    assert importer.ledger.state(digest)["scanned"] is True
 
 
 def test_retire_conflicting_renames_with_underscore_number(tmp_path):
@@ -365,6 +566,30 @@ def test_missing_plex_token_does_not_mark_scanned(tmp_path):
     assert not importer.ledger.state(digest).get("scanned")
     again = importer.cycle(notify=False)
     assert any("token is missing" in note for note in again)
+
+
+def test_finished_torrent_already_imported_is_removed(tmp_path):
+    root = tmp_path / "movies"
+    root.mkdir()
+    digest = "ab" * 20
+    download = Download(digest, "Bobs.Burgers.S01.mkv", "/home/ttt/Downloads", (
+        RemoteFile("Bobs.Burgers.S01.mkv", 5),
+    ))
+    dest = root / "Bob's Burgers" / "Season 01"
+    dest.mkdir(parents=True)
+    deluge = _Deluge([download], {digest})
+    importer = _importer(
+        tmp_path, deluge, _Transport({}), _Plex(), [root], None, free=100 * 1024 ** 3,
+    )
+    importer.ledger.remember(digest, Label("show", "Bob's Burgers", season=1))
+    importer.ledger.mark(digest, status="imported", dest=str(dest), scanned=True)
+    notes = importer.cycle(notify=False)
+    assert deluge.removed == [digest]
+    assert any("already in the library" in note.lower() for note in notes)
+    assert any("Removed the finished copy" in note for note in notes)
+    again = importer.cycle(notify=False)
+    assert again == []
+    assert deluge.removed == [digest, digest]
 
 
 def test_finished_movie_is_copied_removed_and_scanned(tmp_path):

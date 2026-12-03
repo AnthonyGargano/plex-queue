@@ -25,7 +25,7 @@ from plex_queue.boost import (
     title_key_is_precise,
 )
 from plex_queue.decide import AlreadyHave, Enqueue, NoUpgrade, NothingFound, UnknownQuality, decide
-from plex_queue.errors import public_error
+from plex_queue.errors import public_error, redact_paths
 from plex_queue.imdb import Identity, fetch_collection, fetch_imdb, infer_kind
 from plex_queue.library import fill_heights
 from plex_queue.models import Copy, Torrent, bucket, torrent_line
@@ -88,6 +88,7 @@ class RequestBudget:
 class _RequestContext:
     user_id: int | None = None
     budget: RequestBudget | None = None
+    name: str = ""
     charged: bool = False  # a budget slot is reserved for this request
     token: object | None = None  # identifies that slot for release
     added: bool = False  # a torrent was really added
@@ -110,6 +111,7 @@ class Service:
         import_margin: int = 0,
         plex_db: Path | None = None,
         guest_max_active: int = 0,
+        on_guest_add: Callable[[str], None] | None = None,
     ):
         self.library = library
         self.search = search
@@ -125,6 +127,12 @@ class Service:
         self.import_margin = int(import_margin or 0)
         self.plex_db = Path(plex_db) if plex_db else getattr(library, "plex_db", None)
         self.guest_max_active = max(0, int(guest_max_active or 0))
+        # Owner ping when someone else actually adds a torrent. Failures here
+        # must not fail the request.
+        self.on_guest_add = on_guest_add
+        # Hashes added for a guest when the ledger write failed. They still
+        # count toward that guest's active cap until the torrent finishes.
+        self._orphan_adds: dict[int, set[str]] = {}
         self._lock = threading.RLock()
         # One request runs on one worker thread; collection and season fills
         # call request() recursively, so the context lives per thread.
@@ -165,6 +173,46 @@ class Service:
         if ctx is not None:
             ctx.added = True
 
+    def _orphan_requester(self, info_hash: str) -> int | None:
+        """Requester to record when a previous ledger write for this add failed."""
+        uid = self._requester()
+        if uid is None:
+            return None
+        digest = info_hash.lower()
+        if digest in self._orphan_adds.get(int(uid), set()):
+            return int(uid)
+        if self.ledger is not None and digest in self.ledger.orphans_for(uid):
+            return int(uid)
+        return None
+
+    def _guest_add_text(self, parsed, display, replacing, *, episode=None) -> str | None:
+        """Owner ping text when someone else just added a torrent. None to skip."""
+        if self.on_guest_add is None or self.access is None or not self.access.owner_id:
+            return None
+        uid = self._requester()
+        if uid is None or self.access.is_owner(int(uid)):
+            return None
+        ctx = self._ctx()
+        who = _one_line(redact_paths((ctx.name if ctx else "") or "")) or f"id {uid}"
+        title = _one_line(redact_paths(_requested_label(parsed, display, episode)), limit=160)
+        height = getattr(replacing, "height", None) if replacing is not None else None
+        if height:
+            detail = f"Replacing a {int(height)}p copy."
+        elif replacing is not None and getattr(replacing, "path", None):
+            detail = "Replacing a lower-quality copy."
+        else:
+            detail = "New — not in the library."
+        return f"{who} requested {title}.\n{detail}"
+
+    def _send_guest_adds(self, notes: list[str]) -> None:
+        if not notes or self.on_guest_add is None:
+            return
+        for note in notes:
+            try:
+                self.on_guest_add(note)
+            except Exception as exc:
+                log.warning("guest-add notification failed: %s", type(exc).__name__)
+
     def guest_active_count(
         self, torrents: list | None = None, user_id: int | None = None,
     ) -> int:
@@ -182,9 +230,12 @@ class Service:
         if user_id is None or self.ledger is None:
             return len(incomplete)
         states = self.ledger.states()
+        orphans = set(self._orphan_adds.get(int(user_id), set()))
+        orphans |= self.ledger.orphans_for(user_id)
         return sum(
             1 for torrent in incomplete
-            if (states.get(torrent.hash.lower()) or {}).get("requested_by") == user_id
+            if torrent.hash.lower() in orphans
+            or (states.get(torrent.hash.lower()) or {}).get("requested_by") == user_id
         )
 
     def guest_queue_blocked(
@@ -218,18 +269,25 @@ class Service:
         collection_resolver=None, brief: bool = False, as_guest: bool = False,
         kind_lookup=None, user_id: int | None = None,
         budget: RequestBudget | None = None,
+        requester_name: str | None = None,
     ) -> str | Clarify:
         """Look up a title and queue it when needed.
 
         ``user_id`` records who added any torrent (for per-guest active caps).
         ``budget`` is spent once, and only if a torrent is actually added.
+        ``requester_name`` is a display name for the owner ping when this person
+        is not the owner and a torrent is actually added.
         """
         if self._ctx() is not None:
             # Nested call from a collection or season fill: same request.
             return self._request_body(
                 query, kind, resolver, collection_resolver, brief, as_guest, kind_lookup,
             )
-        ctx = _RequestContext(user_id=user_id, budget=budget)
+        ctx = _RequestContext(
+            user_id=user_id,
+            budget=budget,
+            name=_one_line(requester_name or "", limit=80),
+        )
         self._local.ctx = ctx
         try:
             return self._request_body(
@@ -408,45 +466,53 @@ class Service:
                 return f"I found {copies[0].label}, but nothing new to queue."
             return "Nothing matched that title."
         assert isinstance(decision, Enqueue)
-        with self._lock:
-            # Final library check under the Deluge lock window.
-            latest = fill_heights(list(self.library.find(parsed)))
-            final = decide(latest, [], self.min_height, season_coverage=season_coverage)
-            if isinstance(final, AlreadyHave):
-                return _already(
-                    final,
-                    brief,
-                    season=parsed.season if season_coverage else None,
-                    reveal_paths=not as_guest,
+        notice: str | None = None
+        try:
+            with self._lock:
+                # Final library check under the Deluge lock window.
+                latest = fill_heights(list(self.library.find(parsed)))
+                final = decide(latest, [], self.min_height, season_coverage=season_coverage)
+                if isinstance(final, AlreadyHave):
+                    return _already(
+                        final,
+                        brief,
+                        season=parsed.season if season_coverage else None,
+                        reveal_paths=not as_guest,
+                    )
+                existing = _already_in_deluge(
+                    self.deluge.list_torrents(),
+                    decision.hit,
+                    self.min_height,
+                    season=parsed.season,
+                    episode=parsed.episode,
                 )
-            existing = _already_in_deluge(
-                self.deluge.list_torrents(),
-                decision.hit,
-                self.min_height,
-                season=parsed.season,
-                episode=parsed.episode,
-            )
-            if existing:
-                self._remember(existing.hash, parsed, display, decision.replacing)
-                shown = _pretty_name(existing.name)
-                text = (
-                    f"Already in Deluge ({existing.state}, {existing.progress:.0f}%): {shown}"
+                if existing:
+                    self._remember(
+                        existing.hash, parsed, display, decision.replacing,
+                        requester=self._orphan_requester(existing.hash),
+                    )
+                    shown = _pretty_name(existing.name)
+                    text = (
+                        f"Already in Deluge ({existing.state}, {existing.progress:.0f}%): {shown}"
+                    )
+                    return text if brief else self._noted(text)
+                if as_guest:
+                    blocked = self.guest_queue_blocked()
+                    if blocked:
+                        return "Guest download limit reached" if brief else blocked
+                over_budget = self._reserve_budget(brief)
+                if over_budget:
+                    return over_budget
+                self.deluge.add_magnet(magnet_uri(decision.hit))
+                # Deluge accepted it: the slot stays spent even if the ledger write fails.
+                self._spent()
+                self._remember(
+                    decision.hit.info_hash, parsed, display, decision.replacing,
+                    requester=self._requester(),
                 )
-                return text if brief else self._noted(text)
-            if as_guest:
-                blocked = self.guest_queue_blocked()
-                if blocked:
-                    return "Guest download limit reached" if brief else blocked
-            over_budget = self._reserve_budget(brief)
-            if over_budget:
-                return over_budget
-            self.deluge.add_magnet(magnet_uri(decision.hit))
-            # Deluge accepted it: the slot stays spent even if the ledger write fails.
-            self._spent()
-            self._remember(
-                decision.hit.info_hash, parsed, display, decision.replacing,
-                requester=self._requester(),
-            )
+                notice = self._guest_add_text(parsed, display, decision.replacing)
+        finally:
+            self._send_guest_adds([notice] if notice else [])
 
         shown = _pretty_name(decision.hit.name)
         if decision.replacing and decision.replacing.height:
@@ -528,6 +594,19 @@ class Service:
 
         queued: list[tuple[int, object]] = []
         pending: list[tuple[int, object]] = []
+        notices: list[str] = []
+        try:
+            return self._queue_season_episodes_locked(
+                parsed, display, copy_by_episode, best_by_ep, brief, as_guest,
+                queued, pending, notices,
+            )
+        finally:
+            self._send_guest_adds(notices)
+
+    def _queue_season_episodes_locked(
+        self, parsed, display, copy_by_episode, best_by_ep, brief, as_guest,
+        queued, pending, notices,
+    ) -> str:
         with self._lock:
             torrents = self.deluge.list_torrents()
             planned: list[tuple[int, object, object | None]] = []
@@ -544,7 +623,10 @@ class Service:
                     torrents, hit, self.min_height, season=parsed.season, episode=ep,
                 )
                 if existing:
-                    self._remember(existing.hash, parsed, display, replacing, episode=ep)
+                    self._remember(
+                        existing.hash, parsed, display, replacing, episode=ep,
+                        requester=self._orphan_requester(existing.hash),
+                    )
                     pending.append((ep, existing))
                     continue
                 planned.append((ep, hit, replacing))
@@ -561,13 +643,25 @@ class Service:
                 over_budget = self._reserve_budget(brief)
                 if over_budget:
                     return over_budget
+            stopped = False
             for ep, hit, replacing in planned:
-                self.deluge.add_magnet(magnet_uri(hit))
-                self._spent()
-                self._remember(
-                    hit.info_hash, parsed, display, replacing, episode=ep,
-                    requester=self._requester(),
+                try:
+                    self.deluge.add_magnet(magnet_uri(hit))
+                    self._spent()
+                    self._remember(
+                        hit.info_hash, parsed, display, replacing, episode=ep,
+                        requester=self._requester(),
+                    )
+                except Exception:
+                    # Keep episodes already accepted. Do not roll them back.
+                    log.warning("season episode add stopped")
+                    stopped = True
+                    break
+                notice = self._guest_add_text(
+                    parsed, display, replacing, episode=ep,
                 )
+                if notice:
+                    notices.append(notice)
                 torrents.append(
                     Torrent(hit.info_hash, hit.name, "Queued", 0, 0, 0)
                 )
@@ -575,6 +669,10 @@ class Service:
                 queued.append((ep, hit))
 
         shown = display.strip() or " ".join(parsed.tokens)
+        if stopped and not queued and not pending:
+            if brief:
+                return "Could not queue those episodes"
+            return "Could not queue those episodes. Try again in a minute."
         season = parsed.season or 0
         if not queued and pending:
             codes = ", ".join(f"E{ep:02d}" for ep, _ in pending)
@@ -584,7 +682,10 @@ class Service:
             return text if brief else self._noted(text)
         codes = ", ".join(f"E{ep:02d}" for ep, _ in queued)
         if brief:
-            return f"Queued {len(queued)} episode(s) — {shown} S{season:02d} {codes}"
+            text = f"Queued {len(queued)} episode(s) — {shown} S{season:02d} {codes}"
+            if stopped:
+                text += " (stopped early)"
+            return text
         lines = [
             f"No season pack found. Queued {len(queued)} episode(s) "
             f"of {shown} S{season:02d}:"
@@ -596,6 +697,8 @@ class Service:
                 "Already in Deluge: "
                 + ", ".join(f"E{ep:02d}" for ep, _ in pending)
             )
+        if stopped:
+            lines.append("Stopped before the rest of the season. Try the missing episodes again.")
         return self._noted("\n".join(lines))
 
     def _fill_gaps(
@@ -746,8 +849,9 @@ class Service:
 
         Same-title magnets are grouped (movie+year or show+season/episode). A
         title only gets another magnet when every incomplete member is stuck,
-        and only up to ``MAX_MAGNETS_PER_TITLE``. Owner-only when ``user_id``
-        is provided; import-cycle auto-boost omits it.
+        and only when fewer than ``MAX_MAGNETS_PER_TITLE`` incomplete magnets
+        are already queued (one original plus one alternate). Owner-only when
+        ``user_id`` is provided; import-cycle auto-boost omits it.
 
         Manual /boost (``user_id`` set) uses no age wait — 0% and idle is
         enough. Auto-boost keeps the multi-hour gate unless overridden.
@@ -897,26 +1001,12 @@ class Service:
                 for item in live_group
             ):
                 return f"{short}  {name}: a copy for this title is progressing"
-            # Count Deluge + ledger-linked peers so a magnet not yet visible in
-            # list_torrents still counts toward the per-title cap.
-            ledger_active = {
-                digest
-                for digest, row in self.ledger.states().items()
-                if str(row.get("title_key") or "") == (group_key or "")
-                and (
-                    digest in live_rows
-                    or (
-                        row.get("boost_group")
-                        and row.get("status") not in {"imported", "copied"}
-                        and not row.get("boost_cleared")
-                    )
-                )
-            }
-            effective = {item.hash.lower() for item in live_group} | ledger_active
-            if len(effective) >= MAX_MAGNETS_PER_TITLE:
+            # One original plus one alternate, counting only magnets still in
+            # Deluge. A removed alternate does not count, so a vanished rescue
+            # can be tried once more. Do not stack another while one is queued.
+            if len(live_group) >= MAX_MAGNETS_PER_TITLE:
                 return (
-                    f"{short}  {name}: already at {MAX_MAGNETS_PER_TITLE} "
-                    "magnets for this title"
+                    f"{short}  {name}: already has an alternate for this title"
                 )
             alternate = pick_alternate_hit(
                 hits, min_height=self.min_height, exclude_hashes=known_hashes,
@@ -1678,13 +1768,57 @@ class Service:
                 replace_path = str(candidate)
                 replace_height = replacing.height
         ep = parsed.episode if episode is None else episode
-        self.ledger.remember(
-            info_hash,
-            Label(parsed.kind, title, parsed.year, parsed.season, ep),
-            replace_path=replace_path,
-            replace_height=replace_height,
-            requested_by=requester,
-        )
+        if requester and self.ledger is not None:
+            prior = (self.ledger.state(info_hash) or {}).get("requested_by")
+            if prior and int(prior) != int(requester):
+                requester = None
+        try:
+            self.ledger.remember(
+                info_hash,
+                Label(parsed.kind, title, parsed.year, parsed.season, ep),
+                replace_path=replace_path,
+                replace_height=replace_height,
+                requested_by=requester,
+            )
+        except Exception as exc:
+            # Deluge already accepted the magnet. Tell the guest it queued,
+            # and keep the download on this person's cap.
+            log.warning("ledger remember failed after add: %s", type(exc).__name__)
+            if requester:
+                self._orphan_adds.setdefault(int(requester), set()).add(info_hash.lower())
+                try:
+                    self.ledger.note_orphan(info_hash, int(requester))
+                except Exception:
+                    log.warning("could not save orphan add")
+            return
+        if requester:
+            self._orphan_adds.get(int(requester), set()).discard(info_hash.lower())
+            try:
+                self.ledger.clear_orphan(info_hash)
+            except Exception:
+                log.warning("could not clear orphan add")
+
+
+def _one_line(text: str, limit: int = 80) -> str:
+    """Collapse whitespace so a display name cannot break the owner ping."""
+    clean = " ".join(str(text or "").split())
+    if len(clean) > limit:
+        return clean[: limit - 1] + "…"
+    return clean
+
+
+def _requested_label(parsed, display, episode) -> str:
+    title = " ".join(str(display or " ".join(parsed.tokens)).split()) or "a title"
+    title = title.strip().rstrip(",")
+    year = getattr(parsed, "year", None)
+    if year and str(year) not in title:
+        title = f"{title} ({year})"
+    if getattr(parsed, "kind", None) == "show" and getattr(parsed, "season", None):
+        title = f"{title} S{int(parsed.season):02d}"
+        ep = parsed.episode if episode is None else episode
+        if ep:
+            title = f"{title}E{int(ep):02d}"
+    return title
 
 
 def _clarify(query: str) -> Clarify:

@@ -6,11 +6,17 @@ _SENSITIVE_PATH = re.compile(
     r"(?i)(?:"
     r"/home/[^\s\"']+"
     r"|/Users/[^\s\"']+"
-    r"|[A-Za-z]:\\[^\s\"']+"
+    r"|/(?:mnt|media|Volumes)/[^\s\"']+"
+    r"|[A-Za-z]:[/\\][^\s\"']+"
     r"|\\\\[^\s\"']+"
     r"|\.ssh/[^\s\"']+"
     r")"
 )
+
+
+def redact_paths(text: str) -> str:
+    """Replace home, Windows, and UNC paths. Leaves the rest of the text."""
+    return _SENSITIVE_PATH.sub("[path]", str(text or ""))
 
 
 def public_error(exc: BaseException | str) -> str:

@@ -14,7 +14,9 @@ STUCK_MIN_AGE_SECONDS = 2 * 60 * 60
 # Owner /boost skips the age wait — you're looking at Deluge and asking now.
 MANUAL_STUCK_MIN_AGE_SECONDS = 0
 STUCK_MAX_PROGRESS = 1.0
-MAX_MAGNETS_PER_TITLE = 3
+# One queued magnet plus one alternate. A second rescue is how one stuck
+# title turned into a pile of duplicates.
+MAX_MAGNETS_PER_TITLE = 2
 
 
 def is_stuck(

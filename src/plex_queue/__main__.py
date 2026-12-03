@@ -96,6 +96,9 @@ def main(argv: list[str] | None = None) -> None:
         import_margin=config.import_margin,
         plex_db=config.plex_db,
         guest_max_active=config.guest_max_active,
+        on_guest_add=lambda text: send_telegram(
+            config.token, access.owner_id or config.owner_id, text,
+        ),
     )
     importer = Importer(
         deluge=deluge,

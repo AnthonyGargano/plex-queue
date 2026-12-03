@@ -153,14 +153,51 @@ def test_manual_boost_includes_young_idle_torrents(tmp_path):
     assert service2.boost_stuck(only_when_added=True) == ""
 
 
-def test_boost_same_title_all_stuck_can_add_until_cap(tmp_path):
+def test_boost_adds_one_alternate_then_stops(tmp_path):
     movies = tmp_path / "Movies"
     movies.mkdir()
     ledger = Ledger(tmp_path / "imports.json")
     first = "11" * 20
     second = "22" * 20
     third = "33" * 20
-    fourth = "44" * 20
+    ledger.remember(first, Label("movie", "The Bourne Identity", 2002))
+    deluge = _Deluge([
+        _torrent(first, "The.Bourne.Identity.2002.1080p.BluRay.H264.AAC-RARBG"),
+    ])
+
+    class Search:
+        def search(self, query, match_as=None):
+            return [
+                Hit("The.Bourne.Identity.2002.1080p.A", first, 90, 1),
+                Hit("The.Bourne.Identity.2002.1080p.B", second, 80, 1),
+                Hit("The.Bourne.Identity.2002.1080p.C", third, 70, 1),
+            ]
+
+    library = Library(None, [movies])
+    library.loaded = True
+    library.copies = []
+    service = Service(
+        library, Search(), deluge, ledger=ledger, roots=[movies],
+    )
+    text = service.boost_stuck()
+    assert "Boosted 1" in text
+    assert second in "".join(deluge.added)
+    assert len(deluge.torrents) == 2
+    assert MAX_MAGNETS_PER_TITLE == 2
+    # The new magnet is still at 0%. Do not queue a second rescue.
+    text2 = service.boost_stuck()
+    assert "already has an alternate" in text2
+    assert third not in "".join(deluge.added)
+    assert len(deluge.torrents) == 2
+
+
+def test_boost_does_not_stack_when_two_are_already_queued(tmp_path):
+    movies = tmp_path / "Movies"
+    movies.mkdir()
+    ledger = Ledger(tmp_path / "imports.json")
+    first = "11" * 20
+    second = "22" * 20
+    third = "33" * 20
     ledger.remember(first, Label("movie", "The Bourne Identity", 2002))
     ledger.remember(second, Label("movie", "The Bourne Identity", 2002))
     deluge = _Deluge([
@@ -174,7 +211,6 @@ def test_boost_same_title_all_stuck_can_add_until_cap(tmp_path):
                 Hit("The.Bourne.Identity.2002.1080p.A", first, 90, 1),
                 Hit("The.Bourne.Identity.2002.1080p.B", second, 80, 1),
                 Hit("The.Bourne.Identity.2002.1080p.C", third, 70, 1),
-                Hit("The.Bourne.Identity.2002.1080p.D", fourth, 60, 1),
             ]
 
     library = Library(None, [movies])
@@ -184,14 +220,8 @@ def test_boost_same_title_all_stuck_can_add_until_cap(tmp_path):
         library, Search(), deluge, ledger=ledger, roots=[movies],
     )
     text = service.boost_stuck()
-    assert "Boosted 1" in text
-    assert third in "".join(deluge.added)
-    assert len(deluge.torrents) == 3
-    # At cap of 3 all-stuck magnets: no fourth.
-    assert MAX_MAGNETS_PER_TITLE == 3
-    text2 = service.boost_stuck()
-    assert "already at 3 magnets" in text2
-    assert fourth not in "".join(deluge.added)
+    assert "already has an alternate" in text
+    assert deluge.added == []
 
 
 def test_boost_skips_title_when_one_copy_is_progressing(tmp_path):

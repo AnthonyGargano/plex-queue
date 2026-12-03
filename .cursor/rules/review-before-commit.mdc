@@ -1,22 +1,23 @@
 ---
-description: After any code change, run Bugbot and Security Review recursively until clean
+description: Hard gate — after any code is written, recurse Bugbot + Security Review until both are clean
 alwaysApply: true
 ---
 
-# Review gate after every code change
+# Review gate after every code change (hard gate)
 
-Treat **Bugbot** and **Security Review** as a hard gate on every code change in this repo — not only before commits.
+**Bugbot** and **Security Review** are a hard gate on **every** code change in this repo — the moment code is written or edited, not only before commits, and not only when the user asks.
 
-## Required
+## Required loop (no shortcuts)
 
-1. After implementing or changing code (any slice that produces a diff), run **Bugbot** and **Security Review** on the relevant changes (`uncommitted changes` while iterating; `branch changes` once on a branch).
-2. Fix every real finding. Re-run both reviews until:
-   - Bugbot reports no bugs
-   - Security Review reports no issues
-3. Recurse: change → review → fix → review again, until both are clean. Do not stop after one pass if findings remain.
-4. **Do not create a git commit**, amend, or push until both reviews are clean for that diff.
-5. Do not treat “tests passed” or “lints clean” as a substitute for these reviews.
-6. If the user asks to commit/push and reviews are not done or not clean, run the review loop first (or refuse the commit until it passes).
+1. After implementing or changing code (any slice that produces a diff), **immediately** run **Bugbot** and **Security Review** on that diff (`uncommitted changes` while iterating; `branch changes` once work is on a branch).
+2. Fix every real finding.
+3. **Recurse** until both are clean in the same session:
+   - change → Bugbot + Security Review → fix → Bugbot + Security Review again
+   - Stop only when **Bugbot reports no bugs** and **Security Review reports no issues** on the **latest** diff (including fixes from prior passes).
+4. Do **not** stop after one review pass if findings remain. Do **not** call the work “done,” hand off, or move to the next feature until both are clean.
+5. **Do not create a git commit**, amend, or push until both reviews are clean for that diff.
+6. Do not treat “tests passed” or “lints clean” as a substitute for these reviews.
+7. If the user asks to commit/push and reviews are not done or not clean, run the review loop first (or refuse the commit until it passes).
 
 ## Security focus (always)
 
@@ -24,4 +25,4 @@ When Security Review runs, include attention to: path confinement, trash/move/de
 
 ## After commit / follow-up fixes
 
-If a later fix lands, re-run the same gate on the new diff before any further commit.
+If a later fix lands, re-run the same recursive gate on the new diff before any further commit or “done” claim.
