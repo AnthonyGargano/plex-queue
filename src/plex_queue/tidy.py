@@ -295,7 +295,59 @@ def bucket_of(path: Path | str, buckets: dict[str, tuple[Path, ...]]) -> str | N
 
 
 _KIDS_SHELF = re.compile(r"\bkids\b|\bchildren\b", re.IGNORECASE)
-_CHRISTMAS_WORD = re.compile(r"\bchristmas\b", re.IGNORECASE)
+# Strong Christmas cues in a movie title/release. Bare "holiday" is omitted on
+# purpose ("Roman Holiday"). Ambiguous names without these cues (Spirited,
+# Better Watch Out) still rely on Plex's Holiday genre for tidy moves.
+_CHRISTMAS_TITLE = re.compile(
+    r"\b(?:"
+    r"christmas|xmas|santa|santas?|claus|scrooge|grinch|krampus|"
+    r"nutcracker|nativity|frosty|rudolph|klaus|"
+    r"jingle(?:\s+all\s+the\s+way)?|"
+    r"polar\s+express|home\s+alone|wonderful\s+life|"
+    r"miracle\s+on\s+34|nightmare\s+before\s+christmas|"
+    r"elves"
+    r")\b"
+    r"|(?<![a-z])elf(?![a-z])",
+    re.IGNORECASE,
+)
+# Whole-title allowlist after stripping year/tags. "Spirited Away" stays out.
+_CHRISTMAS_EXACT = frozenset({
+    "spirited",
+    "better watch out",
+    "the holiday",
+    "love actually",
+    "the family stone",
+    "elf",
+    "klaus",
+})
+
+
+def _title_core(text: str) -> str:
+    """Lowercase title words with year/release tags removed."""
+    work = re.sub(r"[._]+", " ", text or "")
+    work = YEAR.sub(" ", work)
+    work = re.sub(r"\[[^\]]*\]", " ", work)
+    work = re.sub(r"\{[^}]*\}", " ", work)
+    kept = []
+    for word in work.split():
+        token = word.strip(" -()[]")
+        if not token:
+            continue
+        lower = token.lower()
+        if lower in TAGS or lower in RESOLUTION_NUMBERS:
+            continue
+        kept.append(lower)
+    return " ".join(kept)
+
+
+def christmas_title(text: str) -> bool:
+    """True when a movie title/release name clearly signals Christmas."""
+    blob = text or ""
+    if _CHRISTMAS_TITLE.search(blob):
+        return True
+    core = _title_core(blob)
+    # Exact core only — "spirited" matches Spirited, not Spirited Away.
+    return bool(core) and core in _CHRISTMAS_EXACT
 
 
 def shelf_hint(text: str, *, kind: str) -> str | None:
@@ -314,7 +366,7 @@ def shelf_hint(text: str, *, kind: str) -> str | None:
         return "anime_shows" if show else "anime_movies"
     if _KIDS_SHELF.search(blob):
         return "kids_shows" if show else "kids_movies"
-    if not show and _CHRISTMAS_WORD.search(blob):
+    if not show and christmas_title(blob):
         return "christmas"
     if _DOC.search(blob):
         return "documentary"
@@ -417,8 +469,9 @@ def classify_copy(copy: Copy, genres: set[str] | None = None) -> str | None:
     if tags & _KIDS_EXPLICIT or ("family" in tags and "animation" in tags):
         return "kids_shows" if episode else "kids_movies"
     # Holiday genre on movies only; never from bare "holiday" in a title
-    # (Roman Holiday is a romance, not Christmas).
-    if not episode and (tags & _CHRISTMAS_TAGS or "christmas" in title):
+    # (Roman Holiday is a romance, not Christmas). Title cues cover Bad Santa /
+    # Jingle All the Way without waiting on Plex genres.
+    if not episode and (tags & _CHRISTMAS_TAGS or christmas_title(title)):
         return "christmas"
     # Plex often tags standup specials as Documentary + Comedy. Require both
     # plus a person-name title — comedy alone + "Foo: Bar" yanked Star Wars etc.

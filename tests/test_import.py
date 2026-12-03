@@ -109,6 +109,10 @@ def test_shelf_hint_ignores_the_kid_and_roman_holiday():
     assert shelf_hint("Roman Holiday 1953", kind="movie") is None
     assert shelf_hint("Kids", kind="show") == "kids_shows"
     assert shelf_hint("Planet Earth documentary", kind="movie") == "documentary"
+    assert shelf_hint("Bad Santa 2003", kind="movie") == "christmas"
+    assert shelf_hint("Jingle All the Way 1996", kind="movie") == "christmas"
+    assert shelf_hint("Spirited 2022", kind="movie") == "christmas"
+    assert shelf_hint("Spirited Away 2001", kind="movie") is None
 
 
 def test_general_dirs_skip_special_libraries():

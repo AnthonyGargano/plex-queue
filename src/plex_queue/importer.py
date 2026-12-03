@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import stat
 import threading
 import urllib.parse
@@ -217,8 +218,24 @@ class Importer:
                     self.ledger.mark(info_hash, scanned=True)
             if self.library is not None:
                 # Fold new files into the index; avoid a full multi-drive walk.
-                self.library.note_files(scan_dirs)
-        notes.extend(self._promote_upgrades())
+                try:
+                    self.library.note_files(scan_dirs)
+                except (OSError, sqlite3.Error) as exc:
+                    log.warning("library note_files skipped: %s", public_error(exc))
+                    notes.append(
+                        "Skipped refreshing the local library index this cycle — "
+                        f"Plex database was busy or unreadable ({public_error(exc)})."
+                    )
+        try:
+            notes.extend(self._promote_upgrades())
+        except (OSError, sqlite3.Error) as exc:
+            # Live Plex DB reads often spit "database disk image is malformed"
+            # while PMS is writing. Do not abort the whole import cycle for that.
+            log.warning("upgrade promotion skipped: %s", public_error(exc))
+            notes.append(
+                "Skipped upgrade checks this cycle — Plex database was busy or "
+                f"unreadable ({public_error(exc)}). Will retry next cycle."
+            )
         # Retry sibling cleanup only while a boost_group remains (failed remove).
         for info_hash, state in self.ledger.states().items():
             if state.get("status") not in {"imported", "copied"}:

@@ -10,9 +10,8 @@ from plex_queue.importer import Importer
 from plex_queue.ledger import Ledger
 from plex_queue.library import Library
 from plex_queue.models import Copy, Hit
-from plex_queue.place import Label
+from plex_queue.place import CopyJob, Download, Label, RemoteFile
 from plex_queue.service import Service
-from plex_queue.place import CopyJob
 from plex_queue.upgrades import move_to_trash, plex_new_is_best, trash_path, video_locals
 
 
@@ -176,6 +175,108 @@ def test_promote_upgrade_when_plex_confirms(tmp_path):
     notes = importer.cycle(notify=False)
     assert ledger.state(digest)["upgrade_status"] == "pending"
     assert any("Upgrade ready for review" in note for note in notes)
+
+
+def test_malformed_plex_db_does_not_abort_import_cycle(tmp_path):
+    movies = tmp_path / "Movies"
+    movies.mkdir()
+    old = movies / "old.mkv"
+    new = movies / "new.mkv"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    # Not a SQLite file — mimics a torn live read ("database disk image is malformed").
+    db.write_bytes(b"not a sqlite database")
+    digest = "ee" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+    )
+    notes = importer.cycle(notify=False)
+    assert not any("Import cycle stopped early" in note for note in notes)
+    assert any("Skipped upgrade checks this cycle" in note for note in notes)
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+
+
+def test_malformed_plex_db_does_not_abort_note_files_refresh(tmp_path):
+    movies = tmp_path / "Movies"
+    movies.mkdir()
+    db = tmp_path / "plex.db"
+    db.write_bytes(b"not a sqlite database")
+    digest = "dd" * 20
+    finished = Download(
+        digest,
+        "Example.2019.mkv",
+        "/home/ttt/Downloads",
+        (RemoteFile("Example.2019.mkv", 5),),
+    )
+
+    class Transport:
+        def fetch(self, remote, local, size):
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(b"hello")
+
+    class Deluge:
+        def __init__(self):
+            self.removed = []
+
+        def snapshot(self):
+            return [finished], {digest}
+
+        def remove_hash(self, info_hash):
+            self.removed.append(info_hash)
+
+        def list_torrents(self):
+            return []
+
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(digest, Label("movie", "Example", 2019))
+    library = Library(db, [movies])
+    importer = Importer(
+        deluge=Deluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=Transport(),
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        library=library,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+    )
+    notes = importer.cycle(notify=False)
+    assert not any("Import cycle stopped early" in note for note in notes)
+    assert ledger.state(digest)["status"] == "imported"
+    assert library.loaded
+    assert any("Plex index skipped" in note for note in library.notes)
 
 
 def test_idle_cycle_stays_quiet_while_upgrades_are_pending(tmp_path):

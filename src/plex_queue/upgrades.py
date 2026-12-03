@@ -54,27 +54,41 @@ def plex_share_item(
 
 
 def plex_parts_by_item(plex_db: Path) -> dict[int, list[tuple[str, int | None]]]:
-    """Map each Plex metadata item id to its (path_key, height) media parts."""
+    """Map each Plex metadata item id to its (path_key, height) media parts.
+
+    Opens the live Plex SQLite file read-only. While Plex is writing, SQLite can
+    report ``database disk image is malformed`` even when the DB is fine — callers
+    should treat ``OSError`` as "try again next cycle," not a hard import failure.
+    """
     uri = plex_db.resolve().as_posix()
-    connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
     try:
-        rows = connection.execute(
-            """
-            SELECT mi.id, mp.file, m.width, m.height
-            FROM media_parts mp
-            JOIN media_items m ON m.id = mp.media_item_id AND m.deleted_at IS NULL
-            JOIN metadata_items mi ON mi.id = m.metadata_item_id AND mi.deleted_at IS NULL
-            WHERE mp.deleted_at IS NULL AND mp.file IS NOT NULL
-            """
-        )
-        by_item: dict[int, list[tuple[str, int | None]]] = {}
-        for metadata_id, file_path, width, height in rows:
-            if not file_path:
-                continue
-            by_item.setdefault(int(metadata_id), []).append(
-                (path_key(file_path), screen_height(width, height))
+        connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
+    except sqlite3.Error as exc:
+        raise OSError(f"Plex database could not be opened: {exc}") from exc
+    try:
+        try:
+            rows = connection.execute(
+                """
+                SELECT mi.id, mp.file, m.width, m.height
+                FROM media_parts mp
+                JOIN media_items m ON m.id = mp.media_item_id AND m.deleted_at IS NULL
+                JOIN metadata_items mi ON mi.id = m.metadata_item_id AND mi.deleted_at IS NULL
+                WHERE mp.deleted_at IS NULL AND mp.file IS NOT NULL
+                """
             )
-        return by_item
+            by_item: dict[int, list[tuple[str, int | None]]] = {}
+            for metadata_id, file_path, width, height in rows:
+                if not file_path:
+                    continue
+                by_item.setdefault(int(metadata_id), []).append(
+                    (path_key(file_path), screen_height(width, height))
+                )
+            return by_item
+        except sqlite3.DatabaseError as exc:
+            raise OSError(
+                "Plex database is unreadable (malformed or locked). "
+                "Close Plex and retry, or repair/restore the DB."
+            ) from exc
     finally:
         connection.close()
 

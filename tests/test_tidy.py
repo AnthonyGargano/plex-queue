@@ -672,6 +672,32 @@ def test_misplaced_movie_to_documentary(tmp_path):
     assert actions[0].bucket == "documentary"
 
 
+def test_misplaced_christmas_title_from_movies_without_genre(tmp_path):
+    from plex_queue.tidy import _misplaced_actions
+
+    movies = tmp_path / "Movies"
+    christmas = tmp_path / "Christmas Movies"
+    for path in (movies, christmas):
+        path.mkdir(parents=True)
+    film = movies / "Bad Santa (2003)" / "Bad Santa (2003).mkv"
+    film.parent.mkdir(parents=True)
+    film.write_bytes(b"x" * 40)
+    buckets = derive_buckets([movies, christmas], movie_dirs=[movies])
+    copy = Copy(
+        "movie", "Bad Santa", 2003, None, None, None, 1080, str(film), ("bad", "santa"),
+    )
+    actions = _misplaced_actions(
+        [copy],
+        buckets,
+        genres_by_path={},
+        free_of=lambda _path: 10 * 1024 ** 3,
+        margin=0,
+    )
+    assert len(actions) == 1
+    assert actions[0].kind == "move"
+    assert actions[0].bucket == "christmas"
+
+
 def test_classify_roman_holiday_is_not_christmas():
     copy = Copy(
         "movie", "Roman Holiday", 1953, None, None, None, 1080, "x", ("roman", "holiday"),
@@ -682,6 +708,28 @@ def test_classify_roman_holiday_is_not_christmas():
     assert classify_copy(copy, {"holiday"}) == "christmas"
     assert classify_copy(
         Copy("movie", "Elf", 2003, None, None, None, 1080, "x", ("elf",)),
+        set(),
+    ) == "christmas"
+    assert classify_copy(
+        Copy("movie", "Bad Santa", 2003, None, None, None, 1080, "x", ("bad", "santa")),
+        set(),
+    ) == "christmas"
+    assert classify_copy(
+        Copy(
+            "movie", "Jingle All the Way", 1996, None, None, None, 1080, "x",
+            ("jingle", "all", "the", "way"),
+        ),
+        set(),
+    ) == "christmas"
+    assert classify_copy(
+        Copy("movie", "Spirited", 2022, None, None, None, 1080, "x", ("spirited",)),
+        set(),
+    ) == "christmas"
+    assert classify_copy(
+        Copy(
+            "movie", "Spirited Away", 2001, None, None, None, 1080, "x",
+            ("spirited", "away"),
+        ),
         set(),
     ) == "movies"
     assert classify_copy(

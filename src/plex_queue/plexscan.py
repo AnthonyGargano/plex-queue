@@ -38,18 +38,27 @@ def load_sections(db: Path) -> list[tuple[int, Path]]:
     if not db.exists():
         return []
     uri = db.resolve().as_posix()
-    connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
     try:
-        rows = connection.execute(
-            """
-            SELECT library_section_id, root_path
-            FROM section_locations
-            WHERE root_path IS NOT NULL
-            """
-        ).fetchall()
+        connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
+    except sqlite3.Error as exc:
+        raise OSError(f"Plex database could not be opened: {exc}") from exc
+    try:
+        try:
+            rows = connection.execute(
+                """
+                SELECT library_section_id, root_path
+                FROM section_locations
+                WHERE root_path IS NOT NULL
+                """
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise OSError(
+                "Plex database is unreadable (malformed or locked). "
+                "Close Plex and retry, or repair/restore the DB."
+            ) from exc
+        return [(int(section_id), Path(root)) for section_id, root in rows]
     finally:
         connection.close()
-    return [(int(section_id), Path(root)) for section_id, root in rows]
 
 
 def section_id(sections: list[tuple[int, Path]], directory: Path) -> int | None:

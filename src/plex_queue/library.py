@@ -106,10 +106,21 @@ class Library:
         notes: list[str] = []
         known_paths: set[str] = set()
         if self.plex_db and self.plex_db.exists():
-            plex_copies = load_plex(self.plex_db)
+            try:
+                plex_copies = load_plex(self.plex_db)
+            except (OSError, sqlite3.Error) as exc:
+                # Live PMS writes often surface as "database disk image is malformed".
+                # Keep the index usable from disk (or empty) and retry Plex next refresh.
+                log.warning("Plex index skipped: %s", exc)
+                notes.append(
+                    "Plex index skipped (database busy or unreadable); "
+                    "using disk files only this pass."
+                )
+                plex_copies = []
             copies.extend(plex_copies)
             known_paths.update(_key(copy.path) for copy in plex_copies)
-            notes.append(f"Plex index: {len(plex_copies)} files")
+            if plex_copies:
+                notes.append(f"Plex index: {len(plex_copies)} files")
         elif self.plex_db:
             notes.append(f"Plex database not found at {self.plex_db}")
         else:
