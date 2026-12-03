@@ -99,6 +99,8 @@ _ANIME = re.compile(r"\banime\b", re.IGNORECASE)
 _CHRISTMAS = re.compile(r"\bchristmas\b|\bholiday\b", re.IGNORECASE)
 _DOC = re.compile(r"\bdocumentar\w*\b", re.IGNORECASE)
 _STANDUP = re.compile(r"\bstand[\s-]?up\b|\bstandup\b", re.IGNORECASE)
+# "Stand Up to Cancer" etc. — charity/event films, not the Standup shelf.
+_STANDUP_CHARITY = re.compile(r"\bstand[\s-]?up\s+to\b", re.IGNORECASE)
 _WORKOUT = re.compile(r"\bworkout\w*\b|\bfitness\b", re.IGNORECASE)
 _PWNAGE = re.compile(r"\bpwnage\b", re.IGNORECASE)
 _MOVIE = re.compile(r"\bmovies?\b", re.IGNORECASE)
@@ -138,7 +140,7 @@ _STANDUP_SPECIAL = re.compile(
     re.IGNORECASE,
 )
 _NOT_STANDUP_TITLE = re.compile(
-    r"(?i)^(?:"
+    r"^(?:"
     r"south park|star wars|star trek|american pie|austin powers|men in black|"
     r"guardians of|pirates of|history of|book club|police academy|walk hard|"
     r"ace ventura|bridget jones|impractical jokers|absolutely fabulous|"
@@ -147,8 +149,18 @@ _NOT_STANDUP_TITLE = re.compile(
     r"airplane|robin hood|lost boys|jackass|mr\.?\s*monk|behind the mask|"
     r"to all the boys|pathological"
     r")\b"
+    # Narrative features that share "Comedian: Title" / comedian-prefix naming.
+    r"|\b(?:"
+    r"good morning,?\s*vietnam|top five|mrs\.?\s*doubtfire|patch adams|"
+    r"the birdcage|death to smoochy|one hour photo|night at the museum|"
+    r"world'?s greatest dad|license to wed|father'?s day|rv|boulevard|"
+    r"absolute power|august rush|bicentennial man|"
+    r"what dreams may come|popeye|cadillac man|the fisher king|"
+    r"awakenings|dead poets|good will hunting|insomnia"
+    r")\b"
     r"|\b(?:the\s+)?movie\b|\bsequel\b|\bvol\.?\b|\bvolume\b|\bepisode\b|"
-    r"\bpart\s+\d\b"
+    r"\bpart\s+\d\b",
+    re.IGNORECASE,
 )
 _EPISODEISH_TITLE = re.compile(
     r"(?i)\bS\d{1,2}(?:E\d{1,3}|EX\w*|M\d+)\b|"
@@ -304,9 +316,9 @@ _CHRISTMAS_TITLE = re.compile(
     r"nutcracker|nativity|frosty|rudolph|klaus|"
     r"jingle(?:\s+all\s+the\s+way)?|"
     r"polar\s+express|home\s+alone|wonderful\s+life|"
-    r"miracle\s+on\s+34|nightmare\s+before\s+christmas|"
-    r"elves"
+    r"miracle\s+on\s+34|nightmare\s+before\s+christmas"
     r")\b"
+    # Whole-word "elf" only (the 2003 film); not "Elves" horror, not "shelf".
     r"|(?<![a-z])elf(?![a-z])",
     re.IGNORECASE,
 )
@@ -354,13 +366,15 @@ def shelf_hint(text: str, *, kind: str) -> str | None:
     """Shelf implied by the title or release name, with no Plex genres.
 
     Singular "kid" is ignored ("The Kid" is a movie). "Holiday" is ignored
-    ("Roman Holiday" is not a Christmas film). A "First Last: Special" title
-    is not treated as standup here; that guess needs genres and stays a tidy
-    proposal.
+    ("Roman Holiday" is not a Christmas film). Person-name standup specials
+    ("George Carlin: …", known comedians) route to standup without Plex genres;
+    franchise denylists keep Star Wars / Men in Black out.
     """
     blob = text or ""
     show = kind == "show"
-    if _STANDUP.search(blob):
+    if _STANDUP.search(blob) and not _STANDUP_CHARITY.search(blob):
+        return "standup"
+    if not show and _looks_like_standup_special(blob):
         return "standup"
     if _ANIME.search(blob):
         return "anime_shows" if show else "anime_movies"
@@ -464,6 +478,10 @@ def classify_copy(copy: Copy, genres: set[str] | None = None) -> str | None:
     # Fixed priority — Plex often tags standup specials as Documentary (+ Comedy).
     if tags & _STANDUP_TAGS:
         return "standup"
+    # Title-shaped specials (First Last: … / known comedians) without waiting
+    # on Plex genres. Franchise denylist keeps Star Wars / MIB out.
+    if not episode and _looks_like_standup_special(title):
+        return "standup"
     if "anime" in tags:
         return "anime_shows" if episode else "anime_movies"
     if tags & _KIDS_EXPLICIT or ("family" in tags and "animation" in tags):
@@ -473,15 +491,6 @@ def classify_copy(copy: Copy, genres: set[str] | None = None) -> str | None:
     # Jingle All the Way without waiting on Plex genres.
     if not episode and (tags & _CHRISTMAS_TAGS or christmas_title(title)):
         return "christmas"
-    # Plex often tags standup specials as Documentary + Comedy. Require both
-    # plus a person-name title — comedy alone + "Foo: Bar" yanked Star Wars etc.
-    if (
-        not episode
-        and tags & _DOC_TAGS
-        and "comedy" in tags
-        and _looks_like_standup_special(title)
-    ):
-        return "standup"
     if tags & _DOC_TAGS:
         return "documentary"
     if tags & _WORKOUT_TAGS or "workout" in title or "fitness" in title:
@@ -953,8 +962,18 @@ def _misplaced_actions(
         if current == wanted:
             continue
         # Trust intentional specialized shelves entirely (christmas/kids/anime/…).
+        # Exception: Plex often parks standup specials on Documentary; a clear
+        # person-special title may leave Documentary for Standup.
         if current in _SPECIALIZED_BUCKETS:
-            continue
+            title = " ".join(
+                part for part in [(copy.show or ""), copy.title] if part
+            )
+            if not (
+                current == "documentary"
+                and wanted == "standup"
+                and _looks_like_standup_special(title)
+            ):
+                continue
         # Show shelves keep extras, holiday episodes, and documentary/standup
         # clips with the series. Only allow show→show rehomes (kids/anime).
         if current in _SHOW_FAMILY and wanted not in _SHOW_FAMILY:
@@ -1116,13 +1135,74 @@ def _should_undo_move(
     return False
 
 
+# Comedians whose specials often omit the "Name: Special" colon form
+# ("George Carlin Personal Favorites"). Matched against the stripped title core.
+_STANDUP_COMEDIANS = frozenset({
+    "ali wong", "amy schumer", "andrew schulz", "anthony jeselnik",
+    "bert kreischer", "bill burr", "bo burnham", "brad williams",
+    "chris rock", "dave chappelle", "eddie izzard", "eddie murphy",
+    "ellen degeneres", "gabriel iglesias", "george carlin", "hannah gadsby",
+    "hasan minhaj", "iliza shlesinger", "jerry seinfeld", "jim gaffigan",
+    "jimmy carr", "jo koy", "joe rogan", "john mulaney", "katt williams",
+    "kevin hart", "leanne morgan", "louis c.k", "louis ck", "michelle wolf",
+    "mitch hedberg", "nate bargatze", "norm macdonald", "patton oswalt",
+    "richard pryor", "robin williams", "sarah silverman", "sebastian maniscalco",
+    "steven wright", "taylor tomlinson", "tom segura", "trevor noah",
+    "whitney cummings", "zach galifianakis",
+})
+
+
+# Without a "Name: Special" colon, comedian-prefix titles must still look like a
+# special — not "Kevin Hart Ride Along" / "Eddie Murphy Beverly Hills Cop".
+_STANDUP_SPECIALISH = re.compile(
+    r"(?i)\b(?:"
+    r"special|live|unplugged|favorites?|greatest|hits|collection|bits?|"
+    r"standup|stand[\s-]?up|comedy|jammin|hour|raw\b|killed|"
+    r"mark twain|kennedy center|personal favorites"
+    r")\b"
+)
+
+
+def _comedian_in_title(core: str) -> bool:
+    """True when ``core`` starts with a known comedian name.
+
+    ``_title_core`` leaves colons glued to the surname (``morgan:``) and turns
+    ``C.K.`` into ``c k``, so normalize before comparing.
+    """
+    norm = re.sub(r"\s+", " ", (core or "").replace(":", " ")).strip()
+    if not norm:
+        return False
+    for name in _STANDUP_COMEDIANS:
+        # "louis c.k" → "louis c k" to match dot→space in ``_title_core``.
+        name_spaced = re.sub(r"\s+", " ", name.replace(".", " ")).strip()
+        if norm == name_spaced or norm.startswith(name_spaced + " "):
+            return True
+        name_compact = name.replace(".", "").strip()
+        if name_compact != name_spaced and (
+            norm == name_compact or norm.startswith(name_compact + " ")
+        ):
+            return True
+    return False
+
+
 def _looks_like_standup_special(title: str) -> bool:
+    """True for known-comedian specials by title (no Plex genres required).
+
+    Unknown comedians still route via Plex ``stand-up`` genre in ``classify_copy``.
+    Colon form alone is not enough — that caught Pink Floyd / Sesame Street.
+    """
     text = (title or "").strip()
     if not text or "concert" in text.casefold():
         return False
     if _NOT_STANDUP_TITLE.search(text):
         return False
-    return bool(_STANDUP_SPECIAL.search(text))
+    core = _title_core(text)
+    if not core or not _comedian_in_title(core):
+        return False
+    # Known comedian: "Name: Special" or colon-free with special-shaped words.
+    if ":" in text or _STANDUP_SPECIAL.search(text):
+        return True
+    return bool(_STANDUP_SPECIALISH.search(text))
 
 
 def _propose_move(

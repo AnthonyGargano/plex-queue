@@ -698,6 +698,41 @@ def test_misplaced_christmas_title_from_movies_without_genre(tmp_path):
     assert actions[0].bucket == "christmas"
 
 
+def test_misplaced_standup_leaves_documentary_for_person_special(tmp_path):
+    from plex_queue.tidy import _misplaced_actions
+
+    docs = tmp_path / "Documentary"
+    standup = tmp_path / "Standup"
+    for path in (docs, standup):
+        path.mkdir(parents=True)
+    film = docs / "George Carlin Its Bad for Ya (2008)" / "George.Carlin.mkv"
+    film.parent.mkdir(parents=True)
+    film.write_bytes(b"x" * 40)
+    buckets = derive_buckets([docs, standup], movie_dirs=[])
+    copy = Copy(
+        "movie",
+        "George Carlin: It's Bad for Ya!",
+        2008,
+        None,
+        None,
+        None,
+        1080,
+        str(film),
+        ("george", "carlin"),
+    )
+    actions = _misplaced_actions(
+        [copy],
+        buckets,
+        # Plex often tags these Documentary (+ Comedy); title still wins.
+        genres_by_path={path_key(film): {"documentary", "comedy"}},
+        free_of=lambda _path: 10 * 1024 ** 3,
+        margin=0,
+    )
+    assert len(actions) == 1
+    assert actions[0].kind == "move"
+    assert actions[0].bucket == "standup"
+
+
 def test_classify_roman_holiday_is_not_christmas():
     copy = Copy(
         "movie", "Roman Holiday", 1953, None, None, None, 1080, "x", ("roman", "holiday"),
@@ -755,27 +790,28 @@ def test_classify_standup_specials_not_documentary():
         "movie", "South Park: The 25th Anniversary Concert", 2022, None, None, None, 1080, "x",
         ("south",),
     )
-    assert classify_copy(leanne, {"documentary", "comedy"}) == "standup"
-    assert classify_copy(katt, {"documentary", "comedy"}) == "standup"
-    # Comedy alone is not enough — that yanked Star Wars / Guardians into Standup.
+    # Person-name specials route from the title alone (no Plex genres required).
+    assert classify_copy(leanne, set()) == "standup"
+    assert classify_copy(katt, set()) == "standup"
     assert classify_copy(
         Copy(
             "movie", "Brad Williams: Daddy Issues", 2016, None, None, None, 1080, "x",
             ("brad",),
         ),
         {"comedy"},
-    ) == "movies"
+    ) == "standup"
     assert classify_copy(
         Copy(
-            "movie", "Brad Williams: Daddy Issues", 2016, None, None, None, 1080, "x",
-            ("brad",),
+            "movie", "George Carlin Personal Favorites", 2001, None, None, None, 1080, "x",
+            ("george", "carlin"),
         ),
-        {"stand-up", "comedy"},
+        set(),
     ) == "standup"
     assert classify_copy(
         Copy("movie", "Louis C.K.: Hilarious", 2010, None, None, None, 1080, "x", ("louis",)),
-        {"documentary", "comedy"},
+        set(),
     ) == "standup"
+    # Franchise / narrative "Comedian: Feature" titles stay out of Standup.
     assert classify_copy(
         Copy(
             "movie", "Star Wars: Episode I - The Phantom Menace", 1999, None, None, None,
@@ -783,6 +819,56 @@ def test_classify_standup_specials_not_documentary():
         ),
         {"comedy", "adventure"},
     ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Robin Williams: Good Morning, Vietnam", 1987, None, None, None,
+            1080, "x", ("robin", "williams"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Chris Rock: Top Five", 2014, None, None, None, 1080, "x",
+            ("chris", "rock"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Kevin Hart Ride Along", 2014, None, None, None, 1080, "x",
+            ("kevin", "hart"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Eddie Murphy Beverly Hills Cop", 1984, None, None, None, 1080, "x",
+            ("eddie", "murphy"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Pink Floyd: Live at Pompeii", 1972, None, None, None, 1080, "x",
+            ("pink", "floyd"),
+        ),
+        set(),
+    ) == "movies"
+    # Unknown comedian without Plex stand-up genre stays put; genre still wins.
+    assert classify_copy(
+        Copy(
+            "movie", "Jane Doe: Fresh Bits", 2020, None, None, None, 1080, "x",
+            ("jane", "doe"),
+        ),
+        set(),
+    ) == "movies"
+    assert classify_copy(
+        Copy(
+            "movie", "Jane Doe: Fresh Bits", 2020, None, None, None, 1080, "x",
+            ("jane", "doe"),
+        ),
+        {"stand-up"},
+    ) == "standup"
     assert classify_copy(
         Copy(
             "movie", "Men in Black: International", 2019, None, None, None, 1080, "x",
