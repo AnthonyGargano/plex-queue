@@ -14,7 +14,14 @@ from collections.abc import Callable
 from plex_queue.cache import TtlCache
 from plex_queue.config import TorznabConfig, validate_search_endpoint
 from plex_queue.models import Hit
-from plex_queue.titles import franchise_match, parse_request, phrase_match, tokenize
+from plex_queue.place import cleaned_title
+from plex_queue.titles import (
+    franchise_match,
+    is_adult_release,
+    parse_request,
+    phrase_match,
+    tokenize,
+)
 
 log = logging.getLogger(__name__)
 
@@ -27,11 +34,23 @@ def matching_hits(query: str, hits: list[Hit]) -> list[Hit]:
     request = parse_request(query)
     if not request.tokens:
         return []
+    # Keep adult torrents out of normal title matches (Plex library queue).
+    query_is_adult = is_adult_release(query)
     matched = []
     for hit in hits:
-        hit_words = tokenize(hit.name)
+        if is_adult_release(hit.name) and not query_is_adult:
+            continue
+        # Clean release tags/groups/site prefixes so short titles still match
+        # scene names like "The.Boy.2016.1080p.BluRay.x264.DTS-JYK".
+        hit_words = tokenize(cleaned_title(hit.name) or hit.name)
+        hit_parsed = parse_request(hit.name)
+        if (
+            request.year
+            and hit_parsed.year
+            and hit_parsed.year != request.year
+        ):
+            continue
         if request.season is not None:
-            hit_parsed = parse_request(hit.name)
             if hit_parsed.season != request.season:
                 continue
             if (

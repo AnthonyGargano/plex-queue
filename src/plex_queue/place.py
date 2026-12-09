@@ -16,6 +16,9 @@ from plex_queue.titles import (
     SEASON_ONLY,
     SEASON_WORD,
     TAGS,
+    RELEASE_CODEC_TAGS,
+    TRACKER_SITES,
+    TRACKER_TLDS,
     TRAILING_ALL_KIND,
     TRAILING_ALL_SEASONS,
     TRAILING_MOVIE,
@@ -25,6 +28,7 @@ from plex_queue.titles import (
     X_EP,
     YEAR,
     _set_subject,
+    is_year,
     parse_request,
 )
 
@@ -120,6 +124,8 @@ def cleaned_title(text: str) -> str:
     # Drop release-group brackets like [eztv.re] before tokenizing.
     work = re.sub(r"\[[^\]]*\]", " ", work)
     work = re.sub(r"\{[^}]*\}", " ", work)
+    # Audio channel layouts (5.1 / 7.1) before dots become spaces.
+    work = re.sub(r"\b\d+\.\d+\b", " ", work)
     work = re.sub(r"[._]+", " ", work)
     kept = []
     for word in work.split():
@@ -129,18 +135,44 @@ def cleaned_title(text: str) -> str:
         lower = token.lower()
         if lower in TAGS or f".{lower}" in VIDEO_EXTENSIONS:
             continue
-        # Hyphenated tags: x265-RARBG → drop when any segment is a known tag.
+        # Codec/audio plus release group: x265-RARBG, DTS-JYK, AAC-FOO.
+        # Only codec-ish TAGS — not "pack"/"internal" title compounds.
         parts = [part for part in re.split(r"[-]+", lower) if part]
-        if parts and all(part in TAGS or part.isdigit() for part in parts):
+        if len(parts) > 1 and any(part in RELEASE_CODEC_TAGS for part in parts):
             continue
-        if any(part in TAGS for part in parts) and any(
-            part in {"rarbg", "eztv", "ettv", "yts", "yify", "sparks", "flux", "ntb", "cakes"}
-            for part in parts
-        ):
+        if parts and all(part in TAGS or part.isdigit() for part in parts):
+            # Keep theatrical sequel numbers ("Toy Story 2"); drop tag-only tokens.
+            if (
+                len(parts) == 1
+                and parts[0].isdigit()
+                and not is_year(parts[0])
+                and 1 <= int(parts[0]) <= 30
+            ):
+                kept.append(token)
+                continue
             continue
         if SEASON_ONLY.fullmatch(token):
             continue
         kept.append(token)
+    # Drop "www Site tld" / "Site tld" prefixes only (not title words like Me/To).
+    while kept:
+        head = kept[0].lower()
+        if head == "www" and len(kept) >= 2:
+            kept.pop(0)
+            kept.pop(0)  # site label
+            if kept and kept[0].lower() in TRACKER_TLDS:
+                kept.pop(0)
+            continue
+        if head in TRACKER_SITES:
+            kept.pop(0)
+            if kept and kept[0].lower() in TRACKER_TLDS:
+                kept.pop(0)
+            continue
+        # Indexer hex ids like "3b67ad Title" (require a digit so "facade" stays).
+        if re.fullmatch(r"(?i)(?=.*[0-9])[a-f0-9]{6,12}", head):
+            kept.pop(0)
+            continue
+        break
     title = " ".join(kept)
     title = re.sub(r"\(\s*\)", " ", title)
     title = re.sub(r"\s+", " ", title).strip(" -")

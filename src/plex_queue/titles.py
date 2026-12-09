@@ -5,14 +5,33 @@ from dataclasses import dataclass
 
 TAGS = {
     "1080p", "720p", "2160p", "480p", "576p", "4k", "uhd", "hdr", "hdr10",
-    "dv", "sdr", "bluray", "brrip", "bdrip", "webrip", "webdl", "web", "hdtv",
+    "hdr10plus", "dovi", "dolby", "vision", "dv", "sdr", "bluray", "brrip",
+    "bdrip", "webrip", "webdl", "web", "hdtv",
     "hdrip", "dvdrip", "dvd", "remux", "x264", "x265", "h264", "h265", "hevc",
-    "avc", "aac", "ac3", "dts", "truehd", "atmos", "ddp", "amzn", "nf", "hmax",
+    "avc", "aac", "ac3", "dts", "truehd", "atmos", "ddp", "dd", "amzn", "nf", "hmax",
     "dsnp", "atvp", "extended", "proper", "repack", "internal", "limited",
     "unrated", "theatrical", "directors", "cut", "multi", "subs", "subbed",
     "dubbed", "10bit", "8bit", "yts", "yify", "rarbg", "ettv", "eztv", "cam", "hdts",
     "hdcam", "complete", "season", "pack", "hc", "sparks", "flux", "ntb", "cakes",
+    "dl",  # leftover from WEB-DL when the hyphen is normalized
 }
+# Site names that prefix torrent titles ("www UIndex org - Title"). TLDs are
+# stripped only immediately after www/site — never as bare leading title words
+# ("Me Before You", "To Kill a Mockingbird").
+TRACKER_SITES = frozenset({
+    "uindex", "torrenting", "rarbg", "eztv", "ettv", "yts", "yify", "piratebay",
+    "1337x", "limetorrents", "torrentgalaxy", "tgx", "publichd",
+})
+TRACKER_TLDS = frozenset({
+    "org", "com", "net", "to", "me", "cc", "info", "tv", "co", "uk",
+})
+# Hyphenated codec/audio + group (DTS-JYK, x265-RARBG). Broader TAGS like
+# "pack"/"internal" must not kill real title compounds (Six-Pack).
+RELEASE_CODEC_TAGS = frozenset({
+    "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "ac3", "dts",
+    "truehd", "atmos", "ddp", "dd", "bluray", "brrip", "bdrip", "webrip",
+    "webdl", "web", "hdtv", "hdrip", "dvdrip", "remux", "10bit", "8bit",
+})
 ARTICLES = {"a", "an", "the", "and"}
 
 YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
@@ -414,18 +433,90 @@ def _kind_label(word: str) -> str:
     return "show"
 
 
+# Release-name tokens that mark adult / porn torrents. Used to keep XXX results
+# out of the Plex queue even when a short title token would otherwise match.
+# Do not include bare "xxx" — that is also the Vin Diesel film title.
+ADULT_RELEASE_MARKERS = frozenset({
+    "porn", "porno", "brazzers", "onlyfans", "xhamster", "pornhub",
+    "xnxx", "xvideos", "jav", "hentai", "creampie", "blowjob", "handjob",
+    "pussy", "cock", "cunt", "milf", "nsfw", "rule34", "adults",
+})
+_ADULT_RELEASE_PHRASE = re.compile(
+    r"(?i)\b(?:"
+    r"i\s+showed\s+my|"
+    r"shows?\s+her\s+pussy|"
+    # Require a separator so theatrical Stepmom / Stepfather are not flagged.
+    r"step[\s\-._]+(?:mom|mother|dad|father|sister|brother)|"
+    r"only\s*fans"
+    r")\b"
+)
+_ADULT_XXX_TAG = re.compile(
+    r"(?:^|[\s.\-_\[\(])xxx(?:$|[\s.\-_\]\)])",
+    re.IGNORECASE,
+)
+# Exact Vin Diesel titles after tokenize (articles like "the" already dropped).
+_DIESEL_XXX_TITLES = {
+    ("xxx",),
+    ("xxx", "state", "of", "union"),
+    ("xxx", "return", "of", "xander", "cage"),
+}
+_EDITION_JUNK = frozenset({
+    "remastered", "hybrid", "special", "edition", "hd", "restored", "criterion",
+})
+
+
+def is_adult_release(name: str) -> bool:
+    """True when a torrent/file name looks like adult content, not a normal title."""
+    if not name or not str(name).strip():
+        return False
+    if _ADULT_RELEASE_PHRASE.search(name):
+        return True
+    for token in tokenize(name):
+        if token in ADULT_RELEASE_MARKERS:
+            return True
+    lowered = re.sub(r"[^a-z0-9]+", " ", name.lower())
+    if any(marker in lowered.split() for marker in ADULT_RELEASE_MARKERS):
+        return True
+    # Bare .XXX. / [XXX] tags are adult unless the title *is* the Vin Diesel film.
+    if _ADULT_XXX_TAG.search(name):
+        words = tuple(word for word in tokenize(name) if not is_year(word))
+        if _is_diesel_xxx_title(words):
+            return False
+        return True
+    return False
+
+
+def _is_diesel_xxx_title(words: tuple[str, ...]) -> bool:
+    if not words or words[0] != "xxx":
+        return False
+    if words in _DIESEL_XXX_TITLES:
+        return True
+    for title in _DIESEL_XXX_TITLES:
+        if len(title) > 1 and words[: len(title)] == title:
+            return True
+    # Bare xXx plus remastered/hybrid-style leftovers only.
+    rest = words[1:]
+    return bool(rest) and all(word in _EDITION_JUNK or word in TAGS for word in rest)
+
+
 def phrase_match(query_tokens: tuple[str, ...] | list[str], title_words: list[str]) -> bool:
     """True when the query is the whole title, or a franchise prefix sits in front of it.
 
     Words after the query are a different work ("matrix" does not match
-    "matrix reloaded"). A leading franchise does match ("force awakens"
-    matches "star wars the force awakens").
+    "matrix reloaded"). A leading franchise does match for multi-word queries
+    ("force awakens" matches "star wars the force awakens").
+
+    A single-token query must be the entire title. Otherwise "boy" would match
+    "Little Big Boy" or "Delivery Boy".
     """
     words = [word for word in title_words if not is_year(word)]
     query = [word for word in query_tokens if not is_year(word)]
     if not query or len(query) > len(words):
         return False
     width = len(query)
+    # One word is too weak to treat as a franchise suffix.
+    if width == 1:
+        return words == query
     for start in range(len(words) - width + 1):
         if words[start:start + width] == query and not words[start + width:]:
             return True

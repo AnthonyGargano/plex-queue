@@ -322,3 +322,103 @@ def test_phrase_rejects_a_sequel_and_allows_a_franchise_prefix():
     assert phrase_match(("force", "awakens"), awakens)
     assert not phrase_match(("office",), tokenize("Office Space 1999"))
     assert phrase_match(("office",), tokenize("The Office"))
+
+
+def test_single_token_title_does_not_match_a_longer_suffix():
+    # Regression: "The Boy" / "boy" matched standup and adult titles ending in Boy.
+    assert phrase_match(("boy",), tokenize("The Boy 2016"))
+    assert not phrase_match(("boy",), tokenize("Nick Kroll Little Big Boy 2022"))
+    assert not phrase_match(
+        ("boy",),
+        tokenize("Sirina 106th Amateur I Showed My Pussy To The Delivery Boy"),
+    )
+    assert not phrase_match(("boy",), tokenize("The Boys 2019"))
+
+
+def test_the_boy_lookup_does_not_queue_adult_or_standup_hits():
+    from plex_queue.models import Hit
+
+    porn = Hit(
+        name="3b67ad Sirina 106th Amateur I Showed My Pussy To The Delivery Boy",
+        info_hash="aa" * 20,
+        seeders=1,
+        size=1,
+    )
+    standup = Hit(
+        name="Nick.Kroll.Little.Big.Boy.2022.1080p.WEBRip",
+        info_hash="bb" * 20,
+        seeders=50,
+        size=1,
+    )
+    whale = Hit(
+        name="The.Whale.2022.1080p.BluRay",
+        info_hash="cc" * 20,
+        seeders=40,
+        size=1,
+    )
+    real = Hit(
+        name="The.Boy.2016.1080p.BluRay.x264.DTS-JYK",
+        info_hash="dd" * 20,
+        seeders=12,
+        size=1,
+    )
+    mirrored = Hit(
+        name=(
+            "www.UIndex.org - The Boy 2016 UHD BluRay 1080p DD Atmos 5.1 "
+            "DoVi HDR10 x265-SM737"
+        ),
+        info_hash="ff" * 20,
+        seeders=8,
+        size=1,
+    )
+    wrong_year = Hit(
+        name="The.Boy.2015.1080p.BluRay",
+        info_hash="ee" * 20,
+        seeders=30,
+        size=1,
+    )
+    matched = matching_hits(
+        "The Boy 2016", [porn, standup, whale, real, mirrored, wrong_year],
+    )
+    assert {hit.info_hash for hit in matched} == {real.info_hash, mirrored.info_hash}
+    assert matching_hits("The boy movie", [porn, standup, real]) == [real]
+
+
+def test_is_adult_release_flags_explicit_torrent_names():
+    from plex_queue.place import cleaned_title
+    from plex_queue.titles import is_adult_release
+
+    assert is_adult_release(
+        "Sirina 106th Amateur I Showed My Pussy To The Delivery Boy"
+    )
+    assert is_adult_release("Some.Title.XXX.1080p")
+    assert is_adult_release("Some.Title.XXX.PORN.1080p")
+    # Vin Diesel franchise must still queue.
+    assert not is_adult_release("xXx.2002.1080p.BluRay")
+    assert not is_adult_release("xXx.2002.Remastered.1080p")
+    assert not is_adult_release("xXx Return of Xander Cage 2017")
+    assert not is_adult_release("xXx State of the Union 2005 1080p")
+    assert is_adult_release("XXX Hot Girl 1080p")
+    assert is_adult_release("XXX.Return.of.the.Babysitter")
+    assert is_adult_release("Step.Mom.Amateur")
+    assert not is_adult_release("Stepmom 1998 1080p")
+    assert not is_adult_release("The.Boy.2016.1080p.BluRay")
+    assert not is_adult_release("Sex Education S01")
+    assert phrase_match(
+        ("boy",),
+        tokenize(cleaned_title("The.Boy.2016.1080p.WEB-DL.x264") or ""),
+    )
+    assert cleaned_title("Toy.Story.2.2010.1080p.BluRay") == "Toy Story 2"
+    assert phrase_match(
+        ("toy", "story", "2"),
+        tokenize(cleaned_title("Toy.Story.2.2010.1080p.BluRay") or ""),
+    )
+    assert cleaned_title("3b67ad The Boy 2016 1080p") == "The Boy"
+    # Tracker/TLD strip must not eat real title words.
+    assert cleaned_title("Me Before You 2016 1080p") == "Me Before You"
+    assert cleaned_title("To Kill a Mockingbird 1962") == "To Kill a Mockingbird"
+    assert cleaned_title("Six-Pack.1982.1080p") == "Six-Pack"
+    assert cleaned_title(
+        "www.UIndex.org - The Boy 2016 UHD BluRay 1080p DD Atmos 5.1 "
+        "DoVi HDR10 x265-SM737"
+    ) == "The Boy"

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from plex_queue.models import Copy, Hit
-from plex_queue.titles import video_height
+from plex_queue.titles import is_adult_release, video_height
 
 
 @dataclass(frozen=True)
@@ -127,7 +127,12 @@ def _enqueue(
     min_height: int,
     best: Copy | None,
 ) -> Decision:
-    pool = [hit for hit in hits if hit.seeders > 0]
+    # Defense in depth: never pick an adult release even if a caller skipped
+    # matching_hits filtering.
+    pool = [
+        hit for hit in hits
+        if hit.seeders > 0 and not is_adult_release(hit.name)
+    ]
     if best is not None:
         better = [
             hit for hit in pool
