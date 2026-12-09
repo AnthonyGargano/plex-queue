@@ -7,5 +7,11 @@ __pycache__/
 .cursor/*
 !.cursor/rules/
 !.cursor/rules/**
+!.cursor/hooks.json
+!.cursor/hooks/
+!.cursor/hooks/**
+!.cursor/context/
+!.cursor/context/README.md
+!.cursor/context/.gitignore
 config.yaml
 data/

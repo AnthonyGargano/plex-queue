@@ -92,6 +92,9 @@ class _RequestContext:
     charged: bool = False  # a budget slot is reserved for this request
     token: object | None = None  # identifies that slot for release
     added: bool = False  # a torrent was really added
+    title: str = ""
+    kind: str = ""
+    queued: int = 0  # torrents this request actually added
 
 
 class Service:
@@ -286,18 +289,26 @@ class Service:
         ctx = _RequestContext(
             user_id=user_id,
             budget=budget,
-            name=_one_line(requester_name or "", limit=80),
+            name=_one_line(redact_paths(requester_name or ""), limit=80),
         )
         self._local.ctx = ctx
+        started = timed()
+        result = None
+        failed = False
         try:
-            return self._request_body(
+            result = self._request_body(
                 query, kind, resolver, collection_resolver, brief, as_guest, kind_lookup,
             )
+            return result
+        except Exception:
+            failed = True
+            raise
         finally:
             self._local.ctx = None
             if ctx.charged and not ctx.added and ctx.budget is not None:
                 # Reserved a slot but nothing was added (a failed add, say).
                 ctx.budget.release(ctx.token)
+            self._emit_request_summary(query, result, ctx, started, failed=failed)
 
     def _request_body(
         self, query: str, kind: str | None, resolver, collection_resolver,
@@ -363,6 +374,7 @@ class Service:
                     parsed.season, parsed.episode, "movie", parsed.imdb_id,
                     False, None, parsed.collection_limit,
                 )
+        self._capture_request(parsed, display or title)
         if parsed.collection and not brief:
             if parsed.kind == "show":
                 return self._fill_show_seasons(parsed, as_guest=as_guest)
@@ -509,6 +521,7 @@ class Service:
                 self._remember(
                     decision.hit.info_hash, parsed, display, decision.replacing,
                     requester=self._requester(),
+                    count_as_queued=True,
                 )
                 notice = self._guest_add_text(parsed, display, decision.replacing)
         finally:
@@ -651,6 +664,7 @@ class Service:
                     self._remember(
                         hit.info_hash, parsed, display, replacing, episode=ep,
                         requester=self._requester(),
+                        count_as_queued=True,
                     )
                 except Exception:
                     # Keep episodes already accepted. Do not roll them back.
@@ -1044,6 +1058,9 @@ class Service:
                 display,
                 replacing,
                 episode=parsed.episode,
+                requester=int(state["requested_by"]) if state.get("requested_by") else None,
+                requester_name=str(state.get("requester_name") or "") or None,
+                requested_at=str(state.get("requested_at") or "") or None,
             )
             peer_hashes = [item.hash for item in live_group]
             peer_hashes.append(alternate.info_hash)
@@ -1750,11 +1767,17 @@ class Service:
         *,
         episode: int | None = None,
         requester: int | None = None,
+        requester_name: str | None = None,
+        requested_at: str | None = None,
+        count_as_queued: bool = False,
     ) -> None:
         """Label a torrent in the ledger.
 
         Pass ``requester`` only where this call just added the torrent. Already
         queued torrents keep whoever added them.
+
+        Pass ``count_as_queued=True`` only on the post-``add_magnet`` path so
+        orphan "Already in Deluge" repairs do not look like a fresh queue.
         """
         if self.ledger is None or parsed.kind not in {"movie", "show"}:
             return
@@ -1768,10 +1791,23 @@ class Service:
                 replace_path = str(candidate)
                 replace_height = replacing.height
         ep = parsed.episode if episode is None else episode
+        already_requested = False
         if requester and self.ledger is not None:
-            prior = (self.ledger.state(info_hash) or {}).get("requested_by")
+            prior_state = self.ledger.state(info_hash) or {}
+            prior = prior_state.get("requested_by")
+            already_requested = bool(prior_state.get("requested_at"))
             if prior and int(prior) != int(requester):
                 requester = None
+        ctx = self._ctx()
+        if requester and ctx is not None and ctx.name:
+            requester_name = ctx.name
+        elif requester_name:
+            requester_name = _one_line(redact_paths(requester_name), limit=80) or None
+        record_queue = bool(
+            count_as_queued and requester and not already_requested and ctx is not None
+        )
+        if record_queue:
+            ctx.queued += 1
         try:
             self.ledger.remember(
                 info_hash,
@@ -1779,6 +1815,8 @@ class Service:
                 replace_path=replace_path,
                 replace_height=replace_height,
                 requested_by=requester,
+                requester_name=requester_name,
+                requested_at=requested_at,
             )
         except Exception as exc:
             # Deluge already accepted the magnet. Tell the guest it queued,
@@ -1790,13 +1828,98 @@ class Service:
                     self.ledger.note_orphan(info_hash, int(requester))
                 except Exception:
                     log.warning("could not save orphan add")
+            if record_queue:
+                self._emit_queued(info_hash, parsed, display, ep, requester, requester_name)
             return
+        if record_queue:
+            self._emit_queued(info_hash, parsed, display, ep, requester, requester_name)
         if requester:
             self._orphan_adds.get(int(requester), set()).discard(info_hash.lower())
             try:
                 self.ledger.clear_orphan(info_hash)
             except Exception:
                 log.warning("could not clear orphan add")
+
+    def _capture_request(self, parsed, display: str) -> None:
+        ctx = self._ctx()
+        if ctx is None or ctx.title:
+            return
+        shown = _one_line(redact_paths(display or " ".join(parsed.tokens)), limit=120)
+        ctx.title = shown
+        ctx.kind = str(parsed.kind or "")
+
+    def _emit_request_summary(self, query, result, ctx, started: float, *, failed: bool) -> None:
+        title = ctx.title or _one_line(redact_paths(cleaned_title(query) or query), limit=120)
+        # Outcome "queued" follows a real add_magnet (_spent → ctx.added), not
+        # orphan ledger repairs that may leave ctx.queued at 0.
+        outcome = "error" if failed else request_outcome(result, added=ctx.added)
+        emit(
+            "request",
+            status=outcome,
+            outcome=outcome,
+            title=title or None,
+            kind=ctx.kind or None,
+            user_id=ctx.user_id,
+            requester=ctx.name or None,
+            queued=ctx.queued,
+            duration_ms=duration_ms(started),
+        )
+
+    def _emit_queued(
+        self, info_hash, parsed, display, episode, requester: int, requester_name: str | None,
+    ) -> None:
+        emit(
+            "request.queued",
+            status="ok",
+            title=_one_line(redact_paths(_requested_label(parsed, display, episode)), limit=160),
+            kind=parsed.kind or None,
+            season=parsed.season,
+            episode=parsed.episode if episode is None else episode,
+            torrent_id=str(info_hash)[:8],
+            user_id=int(requester),
+            requester=requester_name or None,
+        )
+
+
+def request_outcome(result: object, *, added: bool) -> str:
+    """Bucket a request reply for the dashboard.
+
+    ``added`` wins: a season fill can mention titles already owned and still
+    have queued something.
+    """
+    if added:
+        return "queued"
+    if isinstance(result, Clarify):
+        return "clarify"
+    text = " ".join(str(result or "").split()).casefold()
+    if "hourly limit" in text or "download limit" in text or "limit reached" in text:
+        return "limited"
+    if "already in deluge" in text:
+        return "already_downloading"
+    if (
+        "already on plex" in text
+        or "already have" in text
+        or "library copy is" in text
+        or "check plex" in text
+        or "unknown quality" in text
+    ):
+        return "already_have"
+    if (
+        text.startswith("nothing")
+        or "nothing matched" in text
+        or "nothing found" in text
+        or "nothing new to queue" in text
+    ):
+        return "nothing"
+    if "whether" in text and "movie or" in text:
+        return "clarify"
+    if (
+        "couldn't look up" in text
+        or "could not look up" in text
+        or "couldn't find" in text
+    ):
+        return "lookup_failed"
+    return "other"
 
 
 def _one_line(text: str, limit: int = 80) -> str:

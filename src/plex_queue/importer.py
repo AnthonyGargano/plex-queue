@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import stat
 import threading
@@ -8,8 +9,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from plex_queue.errors import public_error
+from plex_queue.errors import public_error, redact_paths
+from plex_queue.events import duration_ms, emit, timed
 from plex_queue.fetch import TransferError
+from plex_queue.ledger import elapsed_ms, utc_now_iso
+from plex_queue.otel_setup import record_backlog
 from plex_queue.models import pick_for_removal
 from plex_queue.place import (
     SUBTITLE_EXTENSIONS,
@@ -253,6 +257,8 @@ class Importer:
                 boost_note = f"Auto-boost failed: {public_error(exc)}"
             if boost_note:
                 notes.append(boost_note)
+        self._note_plex_arrivals()
+        self._publish_backlog()
         # Idle upgrade backlog is for /upgrades — do not ping every timer tick.
         log.info("import cycle finished (%s note(s))", len(notes))
         from plex_queue.events import emit
@@ -270,6 +276,7 @@ class Importer:
             # Still waiting on VM remove; only re-queue a Plex scan if the last one failed.
             folders = [] if state.get("scanned") else [Path(path) for path in _ledger_dests(state)]
             return None, folders
+        self._note_download_finished(download)
         label = self.ledger.label(download.hash)
         if label is None:
             return self._once(
@@ -342,6 +349,7 @@ class Importer:
         all_jobs = []
         dest_bits: list[tuple[Label, str]] = []
         scan_folders: list[Path] = []
+        copy_started = timed()
         try:
             for group_label, group_root, jobs, _place_name in prepared:
                 for job in jobs:
@@ -357,6 +365,7 @@ class Importer:
                 f"Could not copy {label.title}: {public_error(exc)}",
             ), list(scan_folders)
 
+        copy_ms = duration_ms(copy_started)
         dest = dest_bits[0][1]
         dests = [group_dest for _group_label, group_dest in dest_bits]
         upgrade_fields = self._upgrade_fields(download.hash, all_jobs)
@@ -383,6 +392,7 @@ class Importer:
                 **upgrade_fields,
             ), scan_folders
 
+        self._note_transferred(download.hash, copy_ms, video_locals(all_jobs))
         self.ledger.mark(
             download.hash,
             status="copied",
@@ -743,11 +753,143 @@ class Importer:
         self.ledger.mark(info_hash, status=status, note=note, **extra)
         return note
 
+    def _insight_roots(self) -> tuple[Path, ...]:
+        roots: list[Path] = []
+        roots.extend(self.library_roots)
+        roots.extend(self.movie_dirs)
+        roots.extend(self.show_dirs)
+        for group in self.buckets.values():
+            roots.extend(group)
+        return tuple(roots)
+
+    def _note_download_finished(self, download) -> None:
+        state = self.ledger.state(download.hash) or {}
+        if not state.get("requested_at") or state.get("download_done_at"):
+            return
+        self.ledger.mark(download.hash, download_done_at=utc_now_iso())
+        self._emit_stage("request.downloaded", download.hash, state)
+
+    def _note_transferred(self, info_hash: str, transfer_ms: int, videos: list[str]) -> None:
+        state = self.ledger.state(info_hash) or {}
+        if not state.get("requested_at") or state.get("copied_at"):
+            return
+        roots = self._insight_roots()
+        placed = [
+            str(path)
+            for path in videos
+            if path and not Path(path).is_symlink() and roots and under_roots(Path(path), roots)
+        ]
+        self.ledger.mark(
+            info_hash,
+            copied_at=utc_now_iso(),
+            insight_paths=placed,
+        )
+        self._emit_stage(
+            "request.transferred", info_hash, state, transfer_ms=max(0, int(transfer_ms)),
+        )
+
+    def _note_plex_arrivals(self) -> None:
+        """Stamp a request once every file this import wrote is in the Plex DB.
+
+        Only the paths recorded at copy time count. An older episode already
+        sitting in the same season folder must not look like this request arrived.
+        """
+        if self.plex_db is None or not self.plex_db.exists():
+            return
+        roots = self._insight_roots()
+        if not roots:
+            return
+        pending: list[tuple[str, dict, list[str]]] = []
+        paths: list[str] = []
+        for digest, state in self.ledger.states().items():
+            if state.get("plex_seen_at") or not state.get("requested_at") or not state.get("copied_at"):
+                continue
+            videos = []
+            for raw in state.get("insight_paths") or []:
+                path = Path(str(raw))
+                if path.is_symlink() or not under_roots(path, roots):
+                    continue
+                videos.append(str(path))
+            if not videos:
+                continue
+            pending.append((digest, state, videos))
+            paths.extend(videos)
+        if not pending:
+            return
+        try:
+            known = plex_paths_known(self.plex_db, paths)
+        except OSError as exc:
+            log.warning("plex arrival check skipped: %s", public_error(exc))
+            return
+        for digest, state, videos in pending:
+            if not all(path_key(path) in known for path in videos):
+                continue
+            self.ledger.mark(digest, plex_seen_at=utc_now_iso())
+            self._emit_stage("request.on_plex", digest, state, files=len(videos))
+
+    def _publish_backlog(self) -> None:
+        """Count requests still downloading, or copied and not yet in Plex.
+
+        Uses a fresh Deluge list so removals and new magnets from this cycle
+        are included. A torrent that is gone and not on disk is not in flight.
+        """
+        try:
+            torrents = self.deluge.list_torrents()
+        except Exception as exc:
+            log.warning("backlog gauge skipped: %s", public_error(exc))
+            return
+        live = {str(getattr(item, "hash", "") or "").lower() for item in torrents}
+        downloading = 0
+        awaiting_plex = 0
+        for digest, state in self.ledger.states().items():
+            if not state.get("requested_at") or state.get("plex_seen_at"):
+                continue
+            if state.get("status") == "failed":
+                continue
+            if state.get("copied_at") or state.get("status") in {"copied", "imported"}:
+                awaiting_plex += 1
+                continue
+            if digest.lower() in live:
+                downloading += 1
+        record_backlog(downloading=downloading, awaiting_plex=awaiting_plex)
+
+    def _emit_stage(self, event: str, info_hash: str, state: dict, **extra) -> None:
+        label = self.ledger.label(info_hash)
+        title = ""
+        kind = season = episode = None
+        if label is not None:
+            title = _one_line(redact_paths(label.title), limit=120)
+            kind = label.kind or None
+            season = label.season
+            episode = label.episode
+        requester = state.get("requester_name")
+        user_id = state.get("requested_by")
+        fields = {
+            "status": "ok",
+            "title": title or None,
+            "kind": kind,
+            "season": season,
+            "episode": episode,
+            "torrent_id": str(info_hash)[:8],
+            "user_id": int(user_id) if user_id else None,
+            "requester": str(requester) if requester else None,
+            "duration_ms": elapsed_ms(state.get("requested_at")),
+        }
+        fields.update(extra)
+        emit(event, **fields)
+
     def _notify(self, notes: list[str]) -> None:
         try:
             self.notify("\n\n".join(notes))
         except Exception as exc:
             log.warning("owner notification failed: %s", type(exc).__name__)
+
+
+def _one_line(text: str, limit: int = 80) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) > limit:
+        return clean[: limit - 1] + "…"
+    return clean
 
 
 def _ledger_dests(state: dict) -> list[str]:
@@ -846,27 +988,55 @@ def _is_sample_or_trailer(stem: str) -> bool:
     return "trailer" in text or text.endswith("sample") or ".sample" in text
 
 
-def _videos_under(folder: Path) -> list[str]:
+def _videos_under(
+    folder: Path,
+    roots: tuple[Path, ...] | list[Path] | None = None,
+    *,
+    limit: int = 400,
+) -> list[str]:
+    """Video files under folder, largest first.
+
+    Symlinks are skipped. When ``roots`` is set, the folder and each file must
+    stay inside those library roots.
+    """
     from plex_queue.upgrades import VIDEO_EXTENSIONS
 
+    if folder.is_symlink():
+        return []
+    if roots is not None and (not roots or not under_roots(folder, roots)):
+        return []
     if not folder.exists():
         return []
-    found = []
-    if folder.is_file():
-        if folder.suffix.lower() in VIDEO_EXTENSIONS and not _is_sample_or_trailer(folder.stem):
-            return [str(folder)]
-        return []
-    for path in folder.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
-            continue
+    found: list[tuple[int, str]] = []
+
+    def keep(path: Path) -> None:
+        if path.is_symlink() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+            return
         if _is_sample_or_trailer(path.stem):
-            continue
+            return
+        if roots is not None and not under_roots(path, roots):
+            return
         try:
             size = path.stat().st_size
         except OSError:
             size = 0
         found.append((size, str(path)))
-    if not found:
-        return []
+
+    if folder.is_file():
+        keep(folder)
+    else:
+        skip = {"$recycle.bin", "system volume information", ".trash"}
+        for dirpath, dirs, files in os.walk(folder, followlinks=False):
+            dirs[:] = [
+                name
+                for name in dirs
+                if name.casefold() not in skip and not (Path(dirpath) / name).is_symlink()
+            ]
+            for name in files:
+                keep(Path(dirpath) / name)
+                if len(found) >= limit:
+                    break
+            if len(found) >= limit:
+                break
     found.sort(key=lambda item: item[0], reverse=True)
-    return [path for _size, path in found]
+    return [path for _size, path in found[:limit]]

@@ -5,6 +5,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from plex_queue.errors import redact_paths
 from plex_queue.place import Label
 from plex_queue.signed_state import read_signed_json, write_signed_json
 
@@ -19,6 +20,27 @@ log = logging.getLogger(__name__)
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def elapsed_ms(stamp: object) -> int | None:
+    """Milliseconds from an ISO timestamp until now, or None when it is unusable."""
+    if not stamp:
+        return None
+    try:
+        then = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    delta = datetime.now(timezone.utc) - then.astimezone(timezone.utc)
+    return max(0, int(delta.total_seconds() * 1000))
+
+
+def _display_name(value: object) -> str:
+    clean = " ".join(redact_paths(str(value or "")).split())
+    if len(clean) > 80:
+        return clean[:79] + "…"
+    return clean
 
 
 def _stamp_from_dest(dest: object) -> str | None:
@@ -47,12 +69,16 @@ class Ledger:
         replace_path: str | None = None,
         replace_height: int | None = None,
         requested_by: int | None = None,
+        requester_name: str | None = None,
+        requested_at: str | None = None,
     ) -> None:
         """Remember a label for a torrent.
 
         ``requested_by`` is the Telegram id of whoever added it. Pass it only when
         this call actually added the torrent: passing it sets (and replaces) the
         requester, and omitting it keeps whoever is already recorded.
+        The first such call also stamps ``requested_at`` and, when given, the
+        display name. Later calls do not move that clock.
         """
         with self._lock:
             data = self._ensure()
@@ -71,6 +97,13 @@ class Ledger:
                 current["title_key"] = title_key
             if requested_by:
                 current["requested_by"] = int(requested_by)
+                stamp = str(requested_at or "").strip()
+                if not stamp or len(stamp) > 40:
+                    stamp = utc_now_iso()
+                current.setdefault("requested_at", stamp)
+            shown = _display_name(requester_name)
+            if shown:
+                current.setdefault("requester_name", shown)
             if replace_path:
                 current["replace_path"] = replace_path
                 current["replace_height"] = replace_height
@@ -105,6 +138,8 @@ class Ledger:
         # Who added a torrent is written only by remember() when it is really
         # added; later status updates must never rewrite it.
         fields.pop("requested_by", None)
+        fields.pop("requested_at", None)
+        fields.pop("requester_name", None)
         with self._lock:
             data = self._ensure()
             states = data.setdefault("states", {})

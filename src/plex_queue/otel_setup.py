@@ -23,9 +23,26 @@ _tracer = None
 _event_counter = None
 _import_counter = None
 _tidy_counter = None
+_request_counter = None
+_backlog_gauge = None
 _duration_hist = None
 _providers: list[Any] = []
 _log_handler: logging.Handler | None = None
+
+# Bot replies are seconds. A download can take hours before it is on disk and in Plex.
+_DURATION_BUCKETS_MS = (
+    100,
+    500,
+    1_000,
+    5_000,
+    15_000,
+    60_000,
+    300_000,
+    900_000,
+    3_600_000,
+    10_800_000,
+    86_400_000,
+)
 
 
 def setup_otel(
@@ -37,7 +54,7 @@ def setup_otel(
 ) -> bool:
     """Initialize OTEL providers. Returns True when export is active."""
     global _active, _tracer, _event_counter, _import_counter, _tidy_counter
-    global _duration_hist, _providers, _log_handler
+    global _request_counter, _backlog_gauge, _duration_hist, _providers, _log_handler
 
     shutdown_otel()
     if not enabled:
@@ -64,6 +81,10 @@ def setup_otel(
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.metrics.view import (
+            ExplicitBucketHistogramAggregation,
+            View,
+        )
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -94,7 +115,18 @@ def setup_otel(
             OTLPMetricExporter(endpoint=endpoint, insecure=True),
             export_interval_millis=15000,
         )
-        meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
+        meter_provider = MeterProvider(
+            resource=resource,
+            metric_readers=[metric_reader],
+            views=[
+                View(
+                    instrument_name="plex_queue.operation.duration",
+                    aggregation=ExplicitBucketHistogramAggregation(
+                        boundaries=_DURATION_BUCKETS_MS
+                    ),
+                )
+            ],
+        )
         created.append(meter_provider)
         metrics.set_meter_provider(meter_provider)
 
@@ -124,14 +156,23 @@ def setup_otel(
             "plex_queue.tidy.applies",
             description="Tidy apply outcomes",
         )
+        _request_counter = meter.create_counter(
+            "plex_queue.requests",
+            description="Telegram title lookups, by outcome and person",
+        )
+        _backlog_gauge = meter.create_gauge(
+            "plex_queue.requests.backlog",
+            description="Requested torrents still downloading or not yet in Plex",
+        )
         _duration_hist = meter.create_histogram(
             "plex_queue.operation.duration",
             unit="ms",
-            description="Operation duration in milliseconds",
+            description="Handler time, or elapsed time from request to a later stage",
         )
         _providers = list(created)
         _log_handler = handler
         _active = True
+        record_backlog(downloading=0, awaiting_plex=0)
         log.info("otel export enabled → %s", endpoint)
         return True
     except Exception as exc:  # fail-open
@@ -152,6 +193,8 @@ def setup_otel(
         _event_counter = None
         _import_counter = None
         _tidy_counter = None
+        _request_counter = None
+        _backlog_gauge = None
         _duration_hist = None
         _providers = []
         _log_handler = None
@@ -160,7 +203,7 @@ def setup_otel(
 
 def shutdown_otel() -> None:
     global _active, _tracer, _event_counter, _import_counter, _tidy_counter
-    global _duration_hist, _providers, _log_handler
+    global _request_counter, _backlog_gauge, _duration_hist, _providers, _log_handler
 
     if _log_handler is not None:
         logging.getLogger("plex_queue.events").removeHandler(_log_handler)
@@ -176,6 +219,8 @@ def shutdown_otel() -> None:
     _event_counter = None
     _import_counter = None
     _tidy_counter = None
+    _request_counter = None
+    _backlog_gauge = None
     _duration_hist = None
     _providers = []
     for provider in providers:
@@ -238,6 +283,36 @@ def _assert_localhost_loopback() -> None:
         raise ValueError("otel.endpoint localhost did not resolve to an IP address")
 
 
+def record_backlog(*, downloading: int, awaiting_plex: int) -> None:
+    """Publish how many requested torrents are still in flight."""
+    if not _active or _backlog_gauge is None:
+        return
+    try:
+        _backlog_gauge.set(max(0, int(downloading)), {"stage": "downloading"})
+        _backlog_gauge.set(max(0, int(awaiting_plex)), {"stage": "awaiting_plex"})
+    except Exception as exc:
+        log.debug("otel backlog gauge failed: %s", exc)
+
+
+def _metric_label(value: object, *, fallback: str) -> str:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return fallback
+    if len(text) > 32:
+        return text[:31] + "…"
+    return text
+
+
+def _metric_requester(fields: dict[str, Any]) -> str:
+    name = " ".join(str(fields.get("requester") or "").split())
+    if not name:
+        user_id = fields.get("user_id")
+        name = f"id {user_id}" if user_id else "unknown"
+    if len(name) > 80:
+        return name[:79] + "…"
+    return name
+
+
 def record_event(event: str, fields: dict[str, Any]) -> None:
     """Record metrics and a span event for a domain emit() payload."""
     if not _active:
@@ -251,6 +326,15 @@ def record_event(event: str, fields: dict[str, Any]) -> None:
             _import_counter.add(1, {"status": status or "unknown"})
         if event in {"tidy.apply", "tidy.apply_batch"} and _tidy_counter is not None:
             _tidy_counter.add(1, {"status": status or "unknown"})
+        if event == "request" and _request_counter is not None:
+            _request_counter.add(
+                1,
+                {
+                    "outcome": status or "unknown",
+                    "kind": _metric_label(fields.get("kind"), fallback="unknown"),
+                    "requester": _metric_requester(fields),
+                },
+            )
         duration = fields.get("duration_ms")
         if isinstance(duration, (int, float)) and _duration_hist is not None:
             _duration_hist.record(
