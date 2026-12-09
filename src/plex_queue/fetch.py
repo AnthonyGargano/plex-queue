@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -109,23 +111,58 @@ class SshFetch:
     def fetch(self, remote: str, local: Path, size: int) -> None:
         local.parent.mkdir(parents=True, exist_ok=True)
         partial = local.with_name(local.name + ".part")
+        _prepare_partial(partial)
         command = cat_command(
             self.ssh, self.key, self.user, self._host(), remote, self.known_hosts,
             self.download_roots,
         )
+        handle = None
         try:
-            with partial.open("wb") as handle:
-                completed = self.run(command, stdout=handle, stderr=subprocess.PIPE, check=False)
+            # Exclusive create so a planted symlink cannot be opened for write.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            if nofollow:
+                flags |= nofollow
+            fd = os.open(os.fspath(partial), flags, 0o644)
+            handle = os.fdopen(fd, "wb")
+            completed = self.run(command, stdout=handle, stderr=subprocess.PIPE, check=False)
+            handle.close()
+            handle = None
             if completed.returncode != 0:
                 detail = _stderr(completed)
                 raise TransferError(_safe_remote_detail(detail) or "The copy from the VM failed.")
-            copied = partial.stat().st_size
-            if copied != size:
-                raise TransferError(f"Copied {copied} bytes of {local.name}, expected {size}.")
+            try:
+                info = partial.lstat()
+            except FileNotFoundError as exc:
+                raise TransferError("Partial copy disappeared before finish.") from exc
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise TransferError("Refusing to finish a non-regular .part path.")
+            if info.st_size != size:
+                raise TransferError(
+                    f"Copied {info.st_size} bytes of {local.name}, expected {size}."
+                )
             partial.replace(local)
         except Exception:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
             partial.unlink(missing_ok=True)
             raise
+
+
+def _prepare_partial(partial: Path) -> None:
+    """Remove a leftover regular .part; refuse symlinks / odd nodes."""
+    try:
+        info = partial.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise TransferError("Refusing to write through a .part symlink.")
+    if not stat.S_ISREG(info.st_mode):
+        raise TransferError("Refusing to write a non-regular .part path.")
+    partial.unlink()
 
 
 def _stderr(completed) -> str:

@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from plex_queue.place import confined, safe_name, under_roots
+from plex_queue.place import confined, is_sample_or_trailer, safe_name, under_roots
 from plex_queue.titles import screen_height
 
 RECYCLE_BIN = Path("(Recycle Bin)")
@@ -172,8 +172,7 @@ def video_locals(jobs) -> list[str]:
         path = Path(job.local)
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
-        stem = path.stem.lower()
-        if "trailer" in stem or stem.endswith("sample") or ".sample" in stem:
+        if is_sample_or_trailer(path.stem):
             continue
         candidates.append((int(getattr(job, "size", 0) or 0), str(path)))
     if not candidates:

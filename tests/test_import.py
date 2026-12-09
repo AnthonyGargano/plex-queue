@@ -1031,6 +1031,43 @@ def test_ssh_copy_quotes_spaces_and_checks_the_size(tmp_path):
     assert local.read_bytes() == b"hello"
 
 
+def test_ssh_fetch_refuses_part_symlink(tmp_path):
+    known = tmp_path / "known_hosts"
+    known.write_text(
+        "host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTestsOnly0000000000000000\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret")
+    local = tmp_path / "library" / "out.mkv"
+    local.parent.mkdir()
+    partial = local.with_name(local.name + ".part")
+    try:
+        partial.symlink_to(outside)
+    except OSError:
+        # Windows may require Developer Mode / admin for file symlinks.
+        return
+
+    def run(cmd, stdout, stderr, check):
+        stdout.write(b"hello")
+
+        class Completed:
+            returncode = 0
+            stderr = b""
+
+        return Completed()
+
+    try:
+        SshFetch(Path("key"), "ttt", "host", known, ssh="ssh", run=run).fetch(
+            "/home/ttt/Downloads/x.mkv", local, 5,
+        )
+        assert False, "expected TransferError"
+    except TransferError as exc:
+        assert "symlink" in str(exc).casefold()
+    assert outside.read_bytes() == b"secret"
+    assert not local.exists()
+
+
 def test_telegram_notify_is_skipped_without_an_owner():
     def urlopen(request, timeout):
         raise AssertionError("sent")

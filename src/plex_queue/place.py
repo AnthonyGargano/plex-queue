@@ -6,12 +6,19 @@ from pathlib import Path
 
 from plex_queue.titles import (
     ALL_SEASONS,
+    ARTICLES,
     EP_WORD,
     IMDB_ID,
     IMDB_URL,
     KIND_BEFORE_SEASON,
     LEADING_KIND,
+    CLEAN_TAGS,
+    CLEAN_TITLE_KEEP,
+    QUERY_TAGS,
     RESOLUTION_NUMBERS,
+    SOFT_TITLE_PAIRS,
+    SOFT_TITLE_TAGS,
+    YEAR_TITLE_NOISE,
     SEASON_EP,
     SEASON_ONLY,
     SEASON_WORD,
@@ -120,6 +127,9 @@ def cleaned_title(text: str) -> str:
     work = SEASON_WORD.sub(" ", work)
     work = EP_WORD.sub(" ", work)
     work = SEASON_ONLY.sub(" ", work)
+    # Keep a bare year title (the film "2012") if stripping years would empty it.
+    year_tokens = YEAR.findall(work)
+    year_as_title = bool(re.match(r"\d{4}\b", work.strip()))
     work = YEAR.sub(" ", work)
     # Drop release-group brackets like [eztv.re] before tokenizing.
     work = re.sub(r"\[[^\]]*\]", " ", work)
@@ -136,52 +146,120 @@ def cleaned_title(text: str) -> str:
     # Standalone channel layouts only — not title decimals like 3.10 To Yuma.
     work = re.sub(r"\b(?:[257]\.1|2\.0)\b", " ", work)
     work = re.sub(r"[._]+", " ", work)
-    kept = []
+    # (token, kind): keep | tag | drop. Trailing tags (WEB/PROPER/…) strip;
+    # leading/embedded tags that double as title words (Cut, Web, …) stay.
+    classified: list[tuple[str, str]] = []
     for word in work.split():
         token = word.strip(" -()[]")
         if not token:
             continue
         lower = token.lower()
-        if lower in TAGS or f".{lower}" in VIDEO_EXTENSIONS:
+        if lower in CLEAN_TAGS or f".{lower}" in VIDEO_EXTENSIONS:
+            classified.append((token, "tag" if lower in CLEAN_TAGS else "drop"))
             continue
         # Codec/audio plus release group: x265-RARBG, DTS-JYK, AAC-FOO.
         # Only codec-ish TAGS — not "pack"/"internal" title compounds.
         parts = [part for part in re.split(r"[-]+", lower) if part]
         if len(parts) > 1 and any(part in RELEASE_CODEC_TAGS for part in parts):
+            classified.append((token, "drop"))
             continue
-        if parts and all(part in TAGS or part.isdigit() for part in parts):
-            # Keep theatrical sequel numbers ("Toy Story 2"); drop tag-only tokens.
+        if parts and all(part in CLEAN_TAGS or part.isdigit() for part in parts):
+            # Keep theatrical sequel numbers and title numbers (1408, 237).
             if (
                 len(parts) == 1
                 and parts[0].isdigit()
                 and not is_year(parts[0])
-                and 1 <= int(parts[0]) <= 30
+                and parts[0] not in RESOLUTION_NUMBERS
             ):
-                kept.append(token)
+                classified.append((token, "keep"))
                 continue
+            classified.append((token, "drop"))
             continue
         if SEASON_ONLY.fullmatch(token):
+            classified.append((token, "drop"))
             continue
-        kept.append(token)
+        classified.append((token, "keep"))
+    seq = [(token, kind) for token, kind in classified if kind != "drop"]
+    # Split into non-tag head + trailing tag run.
+    index = len(seq)
+    while index > 0 and seq[index - 1][1] == "tag":
+        index -= 1
+    head, run = seq[:index], seq[index:]
+    head_has_content = any(token.lower() not in ARTICLES for token, _kind in head)
+    if run:
+        soft: list[tuple[str, str]] = []
+        for token, _kind in run:
+            lower = token.lower()
+            if lower not in SOFT_TITLE_TAGS:
+                break
+            if soft and soft[-1][0].lower() == lower:
+                continue
+            soft.append((token, "tag"))
+
+        def _keep_soft_ending(
+            head_tokens: list[tuple[str, str]],
+            soft_tokens: list[tuple[str, str]],
+            *,
+            soft_is_title: bool,
+        ) -> list[tuple[str, str]]:
+            """Keep cut; keep web for known pairs. Soft-run pairs only if title."""
+            if not soft_tokens:
+                return head_tokens
+            first = soft_tokens[0][0].lower()
+            # Directors.Cut as the whole title — not Alien.Directors.Cut.
+            if soft_is_title and len(soft_tokens) >= 2:
+                pair = (soft_tokens[0][0].lower(), soft_tokens[1][0].lower())
+                if pair in SOFT_TITLE_PAIRS:
+                    return head_tokens + soft_tokens[:2]
+            if first == "cut":
+                return head_tokens + soft_tokens[:1]
+            if head_tokens:
+                head_word = re.sub(
+                    r"['’]", "", head_tokens[-1][0].lower(),
+                )
+                if (head_word, first) in SOFT_TITLE_PAIRS:
+                    return head_tokens + soft_tokens[:1]
+            if soft_is_title and first in SOFT_TITLE_TAGS:
+                return head_tokens + soft_tokens[:1]
+            return head_tokens
+
+        if not soft:
+            seq = head
+        elif not head_has_content:
+            # Directors.Cut / The.Web — soft tags are the title.
+            seq = _keep_soft_ending(head, soft, soft_is_title=True)
+        else:
+            # Planes.WEB drops source web; Final.Cut / Deep.Web keep;
+            # Alien.Directors.Cut drops the edition suffix.
+            seq = _keep_soft_ending(head, soft, soft_is_title=False)
+    else:
+        seq = head
+    kept = [token for token, _kind in seq]
     # Drop "www Site tld" / "Site tld" prefixes only (not title words like Me/To).
     while kept:
-        head = kept[0].lower()
-        if head == "www" and len(kept) >= 2:
+        head_tok = kept[0].lower()
+        if head_tok == "www" and len(kept) >= 2:
             kept.pop(0)
             kept.pop(0)  # site label
             if kept and kept[0].lower() in TRACKER_TLDS:
                 kept.pop(0)
             continue
-        if head in TRACKER_SITES:
+        if head_tok in TRACKER_SITES:
             kept.pop(0)
             if kept and kept[0].lower() in TRACKER_TLDS:
                 kept.pop(0)
             continue
         # Indexer hex ids like "3b67ad Title" (require a digit so "facade" stays).
-        if re.fullmatch(r"(?i)(?=.*[0-9])[a-f0-9]{6,12}", head):
+        if re.fullmatch(r"(?i)(?=.*[0-9])[a-f0-9]{6,12}", head_tok):
             kept.pop(0)
             continue
         break
+    # Year-as-title only when the release name starts with the year ("2012.WEB").
+    _year_noise = CLEAN_TAGS | CLEAN_TITLE_KEEP | ARTICLES | YEAR_TITLE_NOISE
+    if year_as_title and year_tokens and (
+        not kept or all(token.lower() in _year_noise for token in kept)
+    ):
+        kept = [year_tokens[0]]
     title = " ".join(kept)
     title = re.sub(r"\(\s*\)", " ", title)
     title = re.sub(r"\s+", " ", title).strip(" -")
@@ -551,9 +629,37 @@ def parse_finished(status: dict) -> tuple[list[Download], set[str]]:
     return finished, hashes
 
 
+def is_sample_or_trailer(stem: str) -> bool:
+    """True for sample/trailer extras — not titles like Trailer Park Boys."""
+    from plex_queue.titles import ARTICLES
+
+    parts = [part for part in re.split(r"[.\-_ ]+", stem.lower()) if part]
+    if not parts:
+        return False
+    # Ignore trailing quality tags so "Movie.Trailer.1080p" still counts.
+    stripped_year = False
+    while parts and (
+        parts[-1] in QUERY_TAGS
+        or parts[-1] in TAGS
+        or parts[-1] in RESOLUTION_NUMBERS
+        or re.fullmatch(r"\d+p", parts[-1])
+        or is_year(parts[-1])
+    ):
+        if is_year(parts[-1]):
+            stripped_year = True
+        parts.pop()
+    if not parts or parts[-1] not in {"trailer", "trailers", "sample", "samples"}:
+        return False
+    # Film titled "Trailer" / "Sample" with a theatrical year is not an extra.
+    if len(parts) == 1 and stripped_year:
+        return False
+    # "The Trailer" / "The Sample" are titles; "Movie Trailer" / bare extras count.
+    body = [part for part in parts[:-1] if part not in ARTICLES]
+    return bool(body) or len(parts) == 1
+
+
 def _extra(path: str) -> bool:
-    stem = Path(path).stem.lower()
-    return stem.endswith("sample") or "trailer" in stem
+    return is_sample_or_trailer(Path(path).stem)
 
 
 def _field(fields: dict, name: str) -> str:

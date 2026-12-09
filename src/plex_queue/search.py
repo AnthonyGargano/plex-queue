@@ -44,9 +44,11 @@ def matching_hits(query: str, hits: list[Hit]) -> list[Hit]:
         # scene names like "The.Boy.2016.1080p.BluRay.x264.DTS-JYK".
         hit_words = tokenize(cleaned_title(hit.name) or hit.name)
         hit_parsed = parse_request(hit.name)
+        # When the request names a year, require the same year on the hit.
+        # Yearless scene names must not fill "Alien 1979".
         if (
             request.year
-            and hit_parsed.year
+            and request.season is None
             and hit_parsed.year != request.year
         ):
             continue

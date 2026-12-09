@@ -984,8 +984,9 @@ def _free_bytes(path: Path) -> int:
 
 
 def _is_sample_or_trailer(stem: str) -> bool:
-    text = stem.lower()
-    return "trailer" in text or text.endswith("sample") or ".sample" in text
+    from plex_queue.place import is_sample_or_trailer
+
+    return is_sample_or_trailer(stem)
 
 
 def _videos_under(

@@ -65,6 +65,22 @@ def test_missing_title_with_no_hits():
     assert isinstance(decide([], []), NothingFound)
 
 
+def test_cam_is_not_chosen_over_a_lower_clean_release():
+    decision = decide(
+        [],
+        [
+            hit("Alien.CAM", 99, "1" * 40),
+            hit("Alien.1979.720p", 5, "2" * 40),
+        ],
+    )
+    assert isinstance(decision, Enqueue)
+    assert decision.hit.info_hash == "2" * 40
+
+
+def test_cam_only_pool_is_nothing_found():
+    assert isinstance(decide([], [hit("Alien.CAM", 99, "1" * 40)]), NothingFound)
+
+
 def test_unknown_height_does_not_queue_a_second_copy():
     decision = decide([movie("Example Story", 2019, None)], [hit("Example.Story.2019.1080p", 20)])
     assert isinstance(decision, UnknownQuality)

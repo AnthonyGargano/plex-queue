@@ -15,6 +15,49 @@ TAGS = {
     "hdcam", "complete", "season", "pack", "hc", "sparks", "flux", "ntb", "cakes",
     "dl",  # leftover from WEB-DL when the hyphen is normalized
 }
+# Words that are also real film/show titles — never strip them when tokenizing
+# user queries ("Internal Affairs", "Season of the Witch", "Complete Unknown").
+TITLE_WORDS_IN_TAGS = frozenset({
+    "complete", "internal", "season", "pack", "cut", "web", "limited",
+    "extended", "proper", "repack", "theatrical", "directors", "unrated",
+    "multi", "subs", "subbed", "dubbed", "hc", "dl", "dvd", "remux",
+})
+# Technical release tags only (codecs, sources, groups).
+QUERY_TAGS = frozenset(TAGS - TITLE_WORDS_IN_TAGS)
+# Filename cleaner strips TAGS, except title-head words that must survive
+# scene names ("Complete Unknown", "Internal Affairs", "Season of the Witch").
+CLEAN_TITLE_KEEP = frozenset({"complete", "internal", "season", "pack"})
+CLEAN_TAGS = frozenset(TAGS - CLEAN_TITLE_KEEP)
+# Edition leftovers that are not TAGS but still not a year-as-title film name.
+YEAR_TITLE_NOISE = frozenset({
+    "remastered", "hybrid", "restored", "criterion", "anniversary", "edition",
+    "special", "imax", "hd", "uhd", "open", "matte", "unrated", "theatrical",
+    "reedit", "reimagined",
+})
+# Soft tags that often end real titles (Deep Web, Final Cut). Trailing strip
+# keeps these unless a hard release tag follows in the same trailing run.
+SOFT_TITLE_TAGS = frozenset({
+    "web", "cut", "limited", "extended", "theatrical", "unrated", "directors",
+})
+# When a hard tag follows (Deep.Web.1080p vs Planes.WEB.1080p), only keep the
+# soft token for known title endings — otherwise it is a source marker.
+# (head_word, soft_tag) kept when a hard quality tag follows — "web" is usually
+# a source marker (Planes.WEB.1080p), so only known "* Web" titles are listed.
+# "cut" is handled separately (almost always a title/edition word).
+SOFT_TITLE_PAIRS = frozenset({
+    ("deep", "web"),
+    ("the", "web"),
+    ("dark", "web"),
+    ("charlotte", "web"),
+    ("charlottes", "web"),
+    ("directors", "cut"),
+    ("director", "cut"),
+})
+_JUNK_RELEASE = re.compile(
+    r"(?i)(?:^|[\s.\-_\[\(])"
+    r"(?:cam|hdcam|hdts|ts|telesync|tc|telecine|scr|screener|dvdscr)"
+    r"(?:$|[\s.\-_\]\)])"
+)
 # Site names that prefix torrent titles ("www UIndex org - Title"). TLDs are
 # stripped only immediately after www/site — never as bare leading title words
 # ("Me Before You", "To Kill a Mockingbird").
@@ -160,6 +203,17 @@ def video_height(name: str) -> int | None:
     return int(match.group(1))
 
 
+def is_junk_release(name: str) -> bool:
+    """True for CAM/TS/screener-style releases that should not be queued."""
+    text = str(name or "").strip()
+    if not text or not _JUNK_RELEASE.search(text):
+        return False
+    # Theatrical Cam (2018): title head is Cam before the year, not a CAM rip.
+    if re.match(r"(?i)^cam(?:[\s._-]+)(?:19|20)\d{2}\b", text):
+        return False
+    return True
+
+
 def tokenize(text: str) -> list[str]:
     text = text.lower().replace("&", " and ")
     # Possessives: "rocko's" / "rocco's" → rocko / rocco (not a stray "s" token).
@@ -171,11 +225,13 @@ def tokenize(text: str) -> list[str]:
     text = re.sub(r"[^a-z0-9]+", " ", text)
     tokens = []
     for token in text.split():
-        if token in TAGS or token in ARTICLES:
+        # Keep title-safe words that also appear in release TAGS.
+        if token in QUERY_TAGS or token in ARTICLES:
             continue
         token = ROMAN_SEQUEL.get(token, token)
         if token.isdigit() and not is_year(token):
-            if token in RESOLUTION_NUMBERS or int(token) > 30:
+            # Drop resolution widths only — keep title numbers (1408, 237, 451).
+            if token in RESOLUTION_NUMBERS:
                 continue
         tokens.append(token)
     return tokens
@@ -326,8 +382,15 @@ def parse_request(text: str) -> Request:
             # "Title tv show" / "tv show Title" with no Sxx → fill every season.
             collection = True
     franchise = " ".join(work.split()) if collection else None
+    tokens = tuple(tokenize(work))
+    # Bare year titles ("2012", "movie 2012") — year was stripped from work.
+    # Clear Request.year so library/year filters use the theatrical year on disk
+    # (the film 2012 is 2009), while tokens still carry the title "2012".
+    if not tokens and year is not None and season is None and episode is None:
+        tokens = (str(year),)
+        year = None
     return Request(
-        raw, tuple(tokenize(work)), year, season, episode, kind, imdb_id,
+        raw, tokens, year, season, episode, kind, imdb_id,
         collection, franchise, limit,
     )
 
@@ -511,7 +574,19 @@ def phrase_match(query_tokens: tuple[str, ...] | list[str], title_words: list[st
     """
     words = [word for word in title_words if not is_year(word)]
     query = [word for word in query_tokens if not is_year(word)]
-    if not query or len(query) > len(words):
+    if not query:
+        # Film titles that *are* a year ("2012"): match the leading year token.
+        # Scene names may still carry the theatrical year after the title year
+        # ("2012.2009.1080p") when cleaned_title was bypassed.
+        years = [word for word in query_tokens if is_year(word)]
+        title_years = [word for word in title_words if is_year(word)]
+        return (
+            len(years) == 1
+            and not words
+            and bool(title_years)
+            and years[0] == title_years[0]
+        )
+    if len(query) > len(words):
         return False
     width = len(query)
     # One word is too weak to treat as a franchise suffix.

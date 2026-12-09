@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from plex_queue.models import Copy
-from plex_queue.place import cleaned_title
+from plex_queue.place import cleaned_title, is_sample_or_trailer
 from plex_queue.titles import (
     Request,
     franchise_match,
@@ -66,8 +66,7 @@ class Library:
                     key = _key(str(video))
                     if key in known:
                         continue
-                    stem = video.stem.lower()
-                    if "trailer" in stem or stem.endswith("sample"):
+                    if is_sample_or_trailer(video.stem):
                         continue
                     self.copies.append(copy_from_file(video))
                     known.add(key)
@@ -95,8 +94,7 @@ class Library:
                 key = _key(str(video))
                 if key in known:
                     continue
-                stem = video.stem.lower()
-                if "trailer" in stem or stem.endswith("sample"):
+                if is_sample_or_trailer(video.stem):
                     continue
                 self.copies.append(copy_from_file(video))
                 known.add(key)
@@ -135,7 +133,7 @@ class Library:
                 for path in _walk_videos(root):
                     if _key(str(path)) in known_paths:
                         continue
-                    if "trailer" in path.stem.lower() or path.stem.lower().endswith("sample"):
+                    if is_sample_or_trailer(path.stem):
                         continue
                     copies.append(copy_from_file(path))
                     disk_count += 1

@@ -1,7 +1,15 @@
 from plex_queue.models import Hit
-from plex_queue.place import cleaned_title
+from plex_queue.place import cleaned_title, is_sample_or_trailer
 from plex_queue.search import matching_hits
-from plex_queue.titles import franchise_match, parse_request, phrase_match, screen_height, tokenize, video_height
+from plex_queue.titles import (
+    franchise_match,
+    is_junk_release,
+    parse_request,
+    phrase_match,
+    screen_height,
+    tokenize,
+    video_height,
+)
 
 
 def test_height_from_release_name():
@@ -333,6 +341,100 @@ def test_single_token_title_does_not_match_a_longer_suffix():
         tokenize("Sirina 106th Amateur I Showed My Pussy To The Delivery Boy"),
     )
     assert not phrase_match(("boy",), tokenize("The Boys 2019"))
+
+
+def test_trailer_segment_skips_extras_not_trailer_park_boys():
+    assert is_sample_or_trailer("Movie.Name.Trailer")
+    assert is_sample_or_trailer("Movie.Name.Trailer.1080p")
+    assert is_sample_or_trailer("Movie-Name-Sample-1080p")
+    assert is_sample_or_trailer("sample")
+    assert not is_sample_or_trailer("Trailer.Park.Boys.S01E01")
+    assert not is_sample_or_trailer("The.Trailer")
+    assert not is_sample_or_trailer("Biosample")
+    assert not is_sample_or_trailer("Foo.Sampler")
+    assert not is_sample_or_trailer("Trailer.2013.1080p")
+
+
+def test_numeric_and_tag_word_titles_stay_requestable():
+    assert parse_request("1408").tokens == ("1408",)
+    film_2012 = parse_request("2012")
+    assert film_2012.tokens == ("2012",)
+    # Year-as-title must not force theatrical-year filtering (film 2012 → 2009).
+    assert film_2012.year is None
+    assert parse_request("Room 237").tokens == ("room", "237")
+    assert parse_request("Internal Affairs").tokens == ("internal", "affairs")
+    assert parse_request("Complete Unknown").tokens == ("complete", "unknown")
+    assert parse_request("Season of the Witch").tokens == ("season", "of", "witch")
+    assert cleaned_title("1408.2007.1080p.BluRay") == "1408"
+    assert cleaned_title("Complete.Unknown.2024.1080p") == "Complete Unknown"
+    assert cleaned_title("2012.2009.1080p.BluRay") == "2012"
+    assert cleaned_title("2012.2009.WEB.1080p") == "2012"
+    assert cleaned_title("2012.2009.COMPLETE.1080p") == "2012"
+    assert cleaned_title("2012.2009.REMASTERED.1080p") == "2012"
+    assert cleaned_title("The.Web.2014.1080p.BluRay") == "The Web"
+    assert cleaned_title("The.Web.2014.WEB.H264") == "The Web"
+    assert cleaned_title("Planes.WEB.1080p.BluRay") == "Planes"
+    assert cleaned_title("Example.Show.2020.WEB.DL.x264") == "Example Show"
+    assert matching_hits(
+        "Planes", [Hit("Planes.WEB.1080p.BluRay", "aa" * 20, 10, 1)],
+    )
+    assert matching_hits(
+        "Example Show",
+        [Hit("Example.Show.2020.WEB.DL.x264", "aa" * 20, 10, 1)],
+    )
+    assert not matching_hits(
+        "Deep", [Hit("Deep.Web.2015.1080p.BluRay", "aa" * 20, 10, 1)],
+    )
+    assert matching_hits(
+        "Deep Web", [Hit("Deep.Web.2015.1080p.BluRay", "aa" * 20, 10, 1)],
+    )
+    assert cleaned_title("Example.Show.2020.PROPER") == "Example Show"
+    assert cleaned_title("Example.Show.2020.REPACK.EXTENDED") == "Example Show"
+    assert cleaned_title("Cut.Throat.Island.1995.1080p.PROPER") == "Cut Throat Island"
+    assert cleaned_title("Web.Therapy.2011.1080p") == "Web Therapy"
+    assert cleaned_title("Deep.Web.2015.1080p.BluRay") == "Deep Web"
+    assert cleaned_title("Final.Cut.2004.1080p") == "Final Cut"
+    assert cleaned_title("Rough.Cut.1980.1080p") == "Rough Cut"
+    assert cleaned_title("Charlottes.Web.2006.1080p") == "Charlottes Web"
+    assert cleaned_title("Charlotte's.Web.2006.1080p") == "Charlotte's Web"
+    assert cleaned_title("2012.2009.SPECIAL.EDITION.1080p") == "2012"
+    assert cleaned_title("2012.2009.IMAX.1080p") == "2012"
+    assert cleaned_title("Directors.Cut.1080p") == "Directors Cut"
+    assert cleaned_title("Alien.Directors.Cut.1979.1080p") == "Alien"
+    assert matching_hits(
+        "Alien", [Hit("Alien.Directors.Cut.1979.1080p", "aa" * 20, 10, 1)],
+    )
+    assert cleaned_title("Planes.WEB") == "Planes"
+    assert cleaned_title("Web.2015.1080p.BluRay") == "Web"
+    assert matching_hits(
+        "2012",
+        [
+            Hit("2012.2009.1080p.BluRay", "aa" * 20, 10, 1),
+            Hit("2012.2009.WEB.1080p", "bb" * 20, 10, 1),
+        ],
+    )
+    assert matching_hits(
+        "The Web",
+        [
+            Hit("The.Web.2014.1080p.BluRay", "aa" * 20, 10, 1),
+            Hit("The.Web.2014.WEB.H264", "bb" * 20, 10, 1),
+        ],
+    )
+    assert not is_junk_release("Cam.2018.1080p.BluRay")
+    assert is_junk_release("Something.2018.CAM.mkv")
+
+
+def test_year_request_rejects_yearless_and_cam_junk():
+    hits = [
+        Hit("Alien.1080p.BluRay", "aa" * 20, 50, 1),
+        Hit("Alien.1979.1080p.BluRay", "bb" * 20, 10, 1),
+        Hit("Alien.CAM", "cc" * 20, 99, 1),
+    ]
+    matched = matching_hits("Alien 1979", hits)
+    assert [hit.info_hash for hit in matched] == ["bb" * 20]
+    assert is_junk_release("Alien.CAM")
+    assert is_junk_release("Movie.2020.HDTS")
+    assert not is_junk_release("Alien.1979.1080p.BluRay")
 
 
 def test_the_boy_lookup_does_not_queue_adult_or_standup_hits():

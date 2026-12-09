@@ -15,6 +15,7 @@ from plex_queue.place import (
     cleaned_title,
     confined,
     gb,
+    is_sample_or_trailer,
     movie_folder,
     safe_filename,
     safe_name,
@@ -1675,9 +1676,9 @@ def _apply_trash(
         raise OSError(
             "Keep/source no longer look like the same title; re-run /tidy."
         )
-    # Prefer live filename tags; fall back to Plex heights stored at audit time.
-    keep_height = video_height(keep_path.name) or _row_height(row.get("keep_height"))
-    source_height = video_height(source.name) or _row_height(row.get("source_height"))
+    # Prefer Plex/audit heights; filename tags are easy to spoof or misname.
+    keep_height = _row_height(row.get("keep_height")) or video_height(keep_path.name)
+    source_height = _row_height(row.get("source_height")) or video_height(source.name)
     if not keep_height or not source_height:
         raise OSError(
             "Could not re-verify resolution for this duplicate; re-run /tidy."
@@ -1839,7 +1840,10 @@ def _looks_like_extra(path: str | Path) -> bool:
             return True
         if "after-show" in lowered or "bonus" in lowered:
             return True
-    name = (parts[-1] if parts else "").casefold()
+    stem = Path(parts[-1] if parts else "").stem
+    if is_sample_or_trailer(stem):
+        return True
+    name = stem.casefold()
     return any(marker in name for marker in _EXTRA_NAME_MARKERS)
 
 

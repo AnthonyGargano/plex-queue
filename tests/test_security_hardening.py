@@ -229,6 +229,36 @@ def test_apply_trash_refuses_higher_source_height(tmp_path):
     assert keep.exists()
 
 
+def test_apply_trash_prefers_audit_heights_over_filename_tags(tmp_path):
+    """Misnamed tags must not authorize trashing the real higher-quality copy."""
+    root = tmp_path / "Movies"
+    root.mkdir()
+    # Filenames lie: "keep" looks 1080p, "source" looks 720p.
+    keep = root / "Example.Story.1080p.mkv"
+    better = root / "Example.Story.720p.mkv"
+    keep.write_bytes(b"a" * 100)
+    better.write_bytes(b"b" * 50)
+    row = {
+        "id": "spoof001",
+        "kind": "trash",
+        "priority": 1,
+        "title": "Example",
+        "detail": "filename tags disagree with plex",
+        "source": str(better),
+        "keep": str(keep),
+        "status": "pending",
+        "keep_height": 480,
+        "source_height": 1080,
+    }
+    try:
+        apply_action(row, roots=[root], trash_dir=tmp_path / "trash", recycle=False)
+        assert False, "expected OSError"
+    except OSError as exc:
+        assert "resolution" in str(exc).lower()
+    assert better.exists()
+    assert keep.exists()
+
+
 def test_fetch_hits_blocks_redirect(monkeypatch):
     import pytest
     import urllib.error
