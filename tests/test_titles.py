@@ -409,6 +409,23 @@ def test_is_adult_release_flags_explicit_torrent_names():
         tokenize(cleaned_title("The.Boy.2016.1080p.WEB-DL.x264") or ""),
     )
     assert cleaned_title("Toy.Story.2.2010.1080p.BluRay") == "Toy Story 2"
+    assert (
+        cleaned_title(
+            "Planes.Trains.And.Automobiles.1987.1080p.BluRay.1400MB.DD5.1.x264-GalaxyRG"
+        )
+        == "Planes Trains And Automobiles"
+    )
+    assert (
+        cleaned_title("Planes Trains And Automobiles 1987 1080p DD 5 1 BluRay")
+        == "Planes Trains And Automobiles"
+    )
+    assert (
+        cleaned_title(
+            "Planes Trains And Automobiles 1987 1080p BluRay 1400MB DD5 1"
+        )
+        == "Planes Trains And Automobiles"
+    )
+    assert cleaned_title("3.10.To.Yuma.2007.1080p.BluRay") == "3 10 To Yuma"
     assert phrase_match(
         ("toy", "story", "2"),
         tokenize(cleaned_title("Toy.Story.2.2010.1080p.BluRay") or ""),

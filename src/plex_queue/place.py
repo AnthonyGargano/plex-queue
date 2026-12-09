@@ -124,8 +124,17 @@ def cleaned_title(text: str) -> str:
     # Drop release-group brackets like [eztv.re] before tokenizing.
     work = re.sub(r"\[[^\]]*\]", " ", work)
     work = re.sub(r"\{[^}]*\}", " ", work)
-    # Audio channel layouts (5.1 / 7.1) before dots become spaces.
-    work = re.sub(r"\b\d+\.\d+\b", " ", work)
+    # Release size tags (1400MB) and glued/spaced audio (DD5.1 / DD 5 1).
+    work = re.sub(r"(?i)\b\d+\s*m(?:i)?b\b", " ", work)
+    # DD5.1 or hybrid "DD5 1" left after a size token.
+    work = re.sub(
+        r"(?i)\b(?:dd|ddp|dts|aac|ac3)\d+(?:\.\d+|\s+\d+)?\b", " ", work,
+    )
+    work = re.sub(
+        r"(?i)\b(?:dd|ddp|dts|aac|ac3)\s+\d+(?:\s*[.\s]\s*\d+)?\b", " ", work,
+    )
+    # Standalone channel layouts only — not title decimals like 3.10 To Yuma.
+    work = re.sub(r"\b(?:[257]\.1|2\.0)\b", " ", work)
     work = re.sub(r"[._]+", " ", work)
     kept = []
     for word in work.split():
