@@ -97,6 +97,20 @@ otel:
   endpoint: "http://127.0.0.1:4317"
   service_name: "plex-queue"
 
+# English sidecar subtitles via OpenSubtitles.com (optional).
+# Register an API consumer at https://www.opensubtitles.com/en/consumers
+# then set api_key. Omit the whole block (or enabled: false) to disable.
+# opensubtitles:
+#   enabled: true
+#   api_key: "PUT_OPENSUBTITLES_API_KEY_HERE"
+#   # Optional account login raises the daily download allowance:
+#   # username: ""
+#   # password: ""
+#   languages: ["en"]
+#   every_minutes: 30
+#   batch_size: 5
+#   user_agent: "plex-queue v1"
+
 tidy:
   auto: false
   # Optional. When omitted, buckets are derived from library.roots + import folders.

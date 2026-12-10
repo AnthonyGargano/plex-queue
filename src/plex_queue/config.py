@@ -15,6 +15,9 @@ from plex_queue.place import general_dirs
 _SETUP_SECRET_PLACEHOLDERS = frozenset({"", "change-this-secret"})
 _MIN_SETUP_SECRET_LEN = 16
 _TORZNAB_KEY_PLACEHOLDERS = frozenset({"", "PUT_TORZNAB_API_KEY_HERE", "change-me"})
+_OPENSUBTITLES_KEY_PLACEHOLDERS = frozenset({
+    "", "PUT_OPENSUBTITLES_API_KEY_HERE", "change-me",
+})
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,19 @@ class TorznabConfig:
     api_key: str
     local_port: int
     remote_port: int
+
+
+@dataclass(frozen=True)
+class OpenSubtitlesConfig:
+    """OpenSubtitles.com REST API for English sidecar downloads."""
+
+    api_key: str
+    languages: tuple[str, ...]
+    every_seconds: int
+    batch_size: int
+    user_agent: str
+    username: str = ""
+    password: str = ""
 
 
 @dataclass(frozen=True)
@@ -63,6 +79,7 @@ class Config:
     otel_endpoint: str
     otel_service_name: str
     torznab: TorznabConfig | None = None
+    opensubtitles: OpenSubtitlesConfig | None = None
     # Loose per-hour cap on title lookups (any outcome). Not the visible budget:
     # only requests that add a torrent spend guest_hourly_limit.
     guest_lookup_limit: int = 60
@@ -163,6 +180,7 @@ def load_config(path: Path | str | None = None) -> Config:
             search.get("torznab"),
             ssh_local_port=int(ssh.get("local_port") or 15884),
         ),
+        opensubtitles=validate_opensubtitles_config(raw.get("opensubtitles")),
     )
 
 
@@ -262,6 +280,47 @@ def validate_torznab_config(
         api_key=api_key,
         local_port=local_port,
         remote_port=remote_port,
+    )
+
+
+def validate_opensubtitles_config(raw) -> OpenSubtitlesConfig | None:
+    """Optional OpenSubtitles block; disabled/absent returns None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SystemExit("opensubtitles must be a mapping with api_key.")
+    if raw.get("enabled") is False:
+        return None
+    api_key = str(raw.get("api_key") or "").strip()
+    if api_key in _OPENSUBTITLES_KEY_PLACEHOLDERS:
+        raise SystemExit(
+            "opensubtitles.api_key is missing "
+            "(register an app at opensubtitles.com and set the key)."
+        )
+    languages_raw = raw.get("languages") or ["en"]
+    if isinstance(languages_raw, str):
+        languages = tuple(
+            part.strip().lower() for part in languages_raw.split(",") if part.strip()
+        )
+    else:
+        languages = tuple(str(item).strip().lower() for item in languages_raw if str(item).strip())
+    if not languages:
+        languages = ("en",)
+    every = max(1, int(raw.get("every_minutes") or 30))
+    batch = max(1, min(50, int(raw.get("batch_size") or 5)))
+    user_agent = str(raw.get("user_agent") or "plex-queue v1").strip() or "plex-queue v1"
+    username = str(raw.get("username") or "").strip()
+    password = str(raw.get("password") or "")
+    if username and not password:
+        raise SystemExit("opensubtitles.password is required when username is set.")
+    return OpenSubtitlesConfig(
+        api_key=api_key,
+        languages=languages,
+        every_seconds=every * 60,
+        batch_size=batch,
+        user_agent=user_agent,
+        username=username,
+        password=password,
     )
 
 

@@ -64,6 +64,7 @@ class Importer:
         library_roots=None,
         booster=None,
         buckets=None,
+        subs_worker=None,
     ):
         self.deluge = deluge
         self.ledger = ledger
@@ -87,6 +88,8 @@ class Importer:
         }
         # Optional callable() -> str for stuck-torrent auto-boost at cycle end.
         self.booster = booster
+        # Optional SubsWorker for English sidecar downloads after import.
+        self.subs_worker = subs_worker
         if download_roots is None:
             self.download_roots = ("/home/ttt/Downloads",)
         else:
@@ -350,10 +353,13 @@ class Importer:
         dest_bits: list[tuple[Label, str]] = []
         scan_folders: list[Path] = []
         copy_started = timed()
+        placed_videos: list[Path] = []
         try:
             for group_label, group_root, jobs, _place_name in prepared:
                 for job in jobs:
                     self._place(job, group_root)
+                    if job.local.suffix.lower() not in SUBTITLE_EXTENSIONS:
+                        placed_videos.append(Path(job.local))
                 all_jobs.extend(jobs)
                 dest = str(common_parent([job.local.parent for job in jobs]))
                 dest_bits.append((group_label, dest))
@@ -374,6 +380,7 @@ class Importer:
             f"Moved {group_label.title} to {group_dest}."
             for group_label, group_dest in dest_bits
         ]
+        self._queue_subs(placed_videos)
         # Mixed pack: some shelves fit, others do not. Keep the torrent so the
         # remaining group can import on a later cycle (already-copied files skip).
         if deferred_space:
@@ -459,6 +466,15 @@ class Importer:
             "imported",
             f"{title} is already in the library. Removed the finished copy from Deluge.",
         )
+
+    def _queue_subs(self, videos: list[Path]) -> None:
+        worker = self.subs_worker
+        if worker is None or not videos:
+            return
+        try:
+            worker.queue_after_import(videos)
+        except Exception:
+            log.exception("subtitle import hook failed")
 
     def _place(self, job, root: Path) -> None:
         if not confined(job.local, root):

@@ -83,6 +83,8 @@ OWNER_HELP = """\
 /tidy skip <id>  dismiss a proposal
 Renames only strip movie release-junk folders; sample before renames all.
 /import  run one import cycle now (copy finished downloads, scan Plex)
+/subs  English OpenSubtitles sidecar status
+/subs once  download one batch of missing English .en.srt files
 /boost  add one alternate magnet for a title stuck at 0% with no download
 When someone else queues a title, you get a message here: new, or replacing a lower-quality copy.
 /allow <id>  let someone request titles
@@ -152,6 +154,7 @@ def build_application(
     access: Access,
     importer=None,
     address: GuestAddress | None = None,
+    subs_worker=None,
 ) -> Application:
     limiter = Limiter()  # hourly budget: only requests that add a torrent
     lookup_limiter = Limiter()  # loose guard on lookups of any outcome
@@ -505,6 +508,38 @@ def build_application(
             return
         await reply(update, "\n\n".join(notes))
 
+    async def subs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await allowed(update, owner_only=True):
+            return
+        if subs_worker is None:
+            await reply(
+                update,
+                "OpenSubtitles is not configured. Add an opensubtitles block to config.yaml.",
+            )
+            return
+        args = list(context.args or [])
+        verb = (args[0].lower() if args else "status")
+        if verb in {"status", "stat", "info"}:
+            await reply(update, await _work(subs_worker.status_text))
+            return
+        if verb in {"once", "run", "cycle"}:
+            await _starting(update)
+            await reply(update, "Downloading one English subtitle batch...")
+
+            def _run_once():
+                results = subs_worker.cycle()
+                if not results:
+                    return "No videos needed English subtitles in this batch.\n" + (
+                        subs_worker.status_text()
+                    )
+                lines = [f"{item.status}: {item.detail}" for item in results]
+                lines.append(subs_worker.status_text())
+                return "\n".join(lines)
+
+            await reply(update, await _work(_run_once))
+            return
+        await reply(update, "Usage: /subs\n/subs once")
+
     async def _sort(update: Update, kind: str, needle: str) -> None:
         if importer is None:
             await reply(update, "Moving finished downloads is not set up.")
@@ -659,6 +694,7 @@ def build_application(
     app.add_handler(CommandHandler("add", add))
     app.add_handler(CommandHandler("sort", sort_cmd))
     app.add_handler(CommandHandler("import", import_cmd))
+    app.add_handler(CommandHandler("subs", subs_cmd))
     app.add_handler(CommandHandler("boost", boost_cmd))
     app.add_handler(CommandHandler("rm", rm))
     app.add_handler(CommandHandler("rmdata", rmdata))

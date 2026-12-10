@@ -34,10 +34,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("run", "check", "tidy", "refresh", "boost"),
+        choices=("run", "check", "tidy", "refresh", "boost", "subs"),
         default="run",
     )
-    parser.add_argument("tidy_args", nargs="*", help="tidy subcommand args")
+    parser.add_argument("tidy_args", nargs="*", help="tidy/subs subcommand args")
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args(argv)
     config = load_config(Path(args.config))
@@ -53,6 +53,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "boost":
         boost_cli(config)
+        return
+    if args.command == "subs":
+        subs_cli(config, args.tidy_args)
         return
     if not config.ready:
         raise SystemExit("Put the Telegram bot token in config.yaml first.")
@@ -100,6 +103,17 @@ def main(argv: list[str] | None = None) -> None:
             config.token, access.owner_id or config.owner_id, text,
         ),
     )
+    subs_worker = None
+    if config.opensubtitles is not None:
+        from plex_queue.subs import SubsWorker
+
+        subs_worker = SubsWorker(
+            config.opensubtitles,
+            config.roots,
+            config.plex_db,
+            config.data_dir / "subs_state.json",
+            config.setup_secret,
+        )
     importer = Importer(
         deluge=deluge,
         ledger=ledger,
@@ -125,10 +139,17 @@ def main(argv: list[str] | None = None) -> None:
         library_roots=config.roots,
         booster=lambda: service.boost_stuck(only_when_added=True),
         buckets=config.tidy_buckets,
+        subs_worker=subs_worker,
     )
-    app = build_application(config, service, access, importer, address)
+    app = build_application(
+        config, service, access, importer, address, subs_worker=subs_worker,
+    )
     stop = threading.Event()
     threading.Thread(target=importer.serve, args=(stop,), name="plex-queue-import", daemon=True).start()
+    if subs_worker is not None:
+        threading.Thread(
+            target=subs_worker.serve, args=(stop,), name="plex-queue-subs", daemon=True,
+        ).start()
     try:
         app.run_polling(drop_pending_updates=True)
     finally:
@@ -220,6 +241,51 @@ def refresh_cli(config) -> None:
     print(service.refresh_plex(owner, progress=print))
 
 
+def subs_cli(config, argv: list[str] | None = None) -> None:
+    """Owner-facing OpenSubtitles status / one batch."""
+    if config.opensubtitles is None:
+        raise SystemExit(
+            "opensubtitles is not configured. Add an opensubtitles block to config.yaml."
+        )
+    if not config.setup_secret_ready:
+        raise SystemExit(
+            "Choose a private telegram.setup_secret (16+ characters) in config.yaml first."
+        )
+    from plex_queue.access import Access as _Access
+    from plex_queue.subs import SubsWorker
+
+    access = _Access(config)
+    owner = access.owner_id or config.owner_id
+    if not owner:
+        raise SystemExit("Set telegram.owner_id (or /claim) before using subs.")
+    worker = SubsWorker(
+        config.opensubtitles,
+        config.roots,
+        config.plex_db,
+        config.data_dir / "subs_state.json",
+        config.setup_secret,
+    )
+    argv = list(argv or [])
+    verb = (argv[0].lower() if argv else "status")
+    if verb in {"status", "stat", "info"}:
+        print(worker.status_text())
+        return
+    if verb in {"once", "run", "cycle"}:
+        results = worker.cycle()
+        if not results:
+            print("No videos needed English subtitles in this batch.")
+            return
+        for item in results:
+            print(f"{item.status}: {item.detail}")
+        print(worker.status_text())
+        return
+    raise SystemExit(
+        "Usage: python -m plex_queue subs\n"
+        "       python -m plex_queue subs status\n"
+        "       python -m plex_queue subs once"
+    )
+
+
 def boost_cli(config) -> None:
     """Scan Deluge for stuck torrents and queue one alternate each."""
     _boot(config)
@@ -274,7 +340,9 @@ def check(config) -> None:
         problems.append(f"SSH key is missing: {config.ssh_key}")
     from plex_queue.securefs import is_world_readable
 
-    for relative in ("access.json", "imports.json", "tidy.json", "ssh_known_hosts"):
+    for relative in (
+        "access.json", "imports.json", "tidy.json", "subs_state.json", "ssh_known_hosts",
+    ):
         path = config.data_dir / relative
         if is_world_readable(path):
             problems.append(f"{path} is world-readable; tighten permissions.")
