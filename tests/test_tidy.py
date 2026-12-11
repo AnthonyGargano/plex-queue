@@ -1729,6 +1729,272 @@ def test_batch_apply_lists_done_actions_and_tidy_last(tmp_path):
     assert "Only the owner" in service.tidy_last(user_id=7)
 
 
+def test_tidy_list_indexes_match_apply_selection(tmp_path):
+    config = _config(tmp_path, owner_id=42)
+    access = Access(config)
+    tidy_ledger = TidyLedger(tmp_path / "tidy.json")
+    rows = []
+    for index in range(1, 6):
+        rows.append(
+            {
+                "id": f"move{index:04d}",
+                "kind": "move",
+                "priority": 3,
+                "title": f"Film {index}",
+                "detail": "misplaced",
+                "source": str(tmp_path / f"src{index}.mkv"),
+                "dest": str(tmp_path / f"dst{index}.mkv"),
+                "status": "pending",
+            }
+        )
+    tidy_ledger.replace_pending(rows)
+    from plex_queue.library import Library
+
+    library = Library(tmp_path / "plex.db", [tmp_path])
+    library.copies = []
+    library.loaded = True
+    service = Service(
+        library,
+        search=None,
+        deluge=_NoDeluge(),
+        access=access,
+        roots=[tmp_path],
+        trash_dir=tmp_path / "trash",
+        tidy_ledger=tidy_ledger,
+        plex=_NoPlex(),
+        tidy_buckets=derive_buckets([tmp_path], movie_dirs=[tmp_path]),
+        plex_db=tmp_path / "plex.db",
+    )
+    listed = service.tidy_list("moves 2-4", user_id=42)
+    assert "#2 " in listed
+    assert "move0002" in listed
+    assert "move0004" in listed
+    assert "move0001" not in listed
+    # Apply selector uses the same ordering/indexes as list.
+    from plex_queue.tidy_select import select_rows
+
+    pending = tidy_ledger.pending({"move"})
+    chosen, err = select_rows(pending, "2-4")
+    assert err is None
+    assert [row["id"] for row in chosen] == ["move0002", "move0003", "move0004"]
+
+
+def test_weak_and_plex_dupe_filters(tmp_path):
+    config = _config(tmp_path, owner_id=42)
+    access = Access(config)
+    tidy_ledger = TidyLedger(tmp_path / "tidy.json")
+    root = tmp_path / "Movies"
+    root.mkdir()
+    plex_src = root / "plex_loser.mkv"
+    weak_src = root / "weak_loser.mkv"
+    keep = root / "keep.mkv"
+    for path in (plex_src, weak_src, keep):
+        path.write_bytes(b"x" * 10)
+    tidy_ledger.replace_pending(
+        [
+            {
+                "id": "trashplx",
+                "kind": "trash",
+                "priority": 1,
+                "title": "Plex Dupe",
+                "detail": "loser",
+                "source": str(plex_src),
+                "keep": str(keep),
+                "confidence": "plex",
+                "status": "pending",
+            },
+            {
+                "id": "trashwkk",
+                "kind": "trash",
+                "priority": 1,
+                "title": "Weak Dupe",
+                "detail": "loser",
+                "source": str(weak_src),
+                "keep": str(keep),
+                "confidence": "weak",
+                "status": "pending",
+            },
+        ]
+    )
+    from plex_queue.library import Library
+
+    library = Library(tmp_path / "plex.db", [root])
+    library.copies = []
+    library.loaded = True
+    service = Service(
+        library,
+        search=None,
+        deluge=_NoDeluge(),
+        access=access,
+        roots=[root],
+        trash_dir=tmp_path / "trash",
+        tidy_ledger=tidy_ledger,
+        plex=_NoPlex(),
+        tidy_buckets=derive_buckets([root], movie_dirs=[root]),
+        plex_db=tmp_path / "plex.db",
+    )
+    weak_list = service.tidy_list("weak", user_id=42)
+    assert "trashwkk" in weak_list
+    assert "trashplx" not in weak_list
+    dupes_list = service.tidy_list("dupes", user_id=42)
+    assert "trashplx" in dupes_list
+    assert "trashwkk" not in dupes_list
+    skipped = service.tidy_skip("weak all", user_id=42)
+    assert "Skipped 1" in skipped
+    assert tidy_ledger.get("trashwkk")["status"] == "skipped"
+    assert tidy_ledger.get("trashplx")["status"] == "pending"
+
+
+def test_prune_history_keeps_done_moves(tmp_path):
+    ledger = TidyLedger(tmp_path / "tidy.json", history_keep=3)
+    rows = []
+    for index in range(5):
+        rows.append(
+            {
+                "id": f"skip{index:04d}",
+                "kind": "rename",
+                "priority": 4,
+                "title": f"Skip {index}",
+                "detail": "x",
+                "source": str(tmp_path / f"s{index}.mkv"),
+                "status": "pending",
+            }
+        )
+    ledger.replace_pending(rows)
+    for index in range(5):
+        ledger.mark(f"skip{index:04d}", status="skipped", updated_at=f"2020-01-0{index + 1}")
+    ledger.replace_pending(
+        [
+            {
+                "id": "movekeep",
+                "kind": "move",
+                "priority": 3,
+                "title": "Keep me",
+                "detail": "moved",
+                "source": str(tmp_path / "old.mkv"),
+                "dest": str(tmp_path / "new.mkv"),
+                "status": "pending",
+            },
+            {
+                "id": "pend0001",
+                "kind": "scan",
+                "priority": 2,
+                "title": "Open",
+                "detail": "orphan",
+                "source": str(tmp_path / "Movies"),
+                "status": "pending",
+            },
+        ]
+    )
+    ledger.mark("movekeep", status="done", updated_at="2020-02-01")
+    dropped = ledger.prune_history(3)
+    assert dropped >= 1
+    assert ledger.get("movekeep") is not None
+    assert ledger.get("movekeep")["status"] == "done"
+    assert ledger.get("pend0001") is not None
+    sticky = [
+        row for row in ledger.list(statuses={"done", "skipped"})
+    ]
+    assert len(sticky) <= 3 or any(
+        row.get("kind") == "move" and row.get("status") == "done" for row in sticky
+    )
+    # Done move retained even among sticky set.
+    assert any(row.get("id") == "movekeep" for row in sticky)
+
+
+def test_tidy_auto_orphans_applies_scans_only(tmp_path):
+    root = tmp_path / "Movies"
+    orphan = root / "Orphan"
+    orphan.mkdir(parents=True)
+    (orphan / "clip.mkv").write_bytes(b"x" * 10)
+    config = _config(tmp_path, owner_id=42)
+    access = Access(config)
+    tidy_ledger = TidyLedger(tmp_path / "tidy.json")
+    tidy_ledger.replace_pending(
+        [
+            {
+                "id": "scanauto",
+                "kind": "scan",
+                "priority": 2,
+                "title": "Orphan",
+                "detail": "orphan",
+                "source": str(orphan),
+                "dest": str(orphan),
+                "status": "pending",
+            },
+            {
+                "id": "moveauto",
+                "kind": "move",
+                "priority": 3,
+                "title": "Leave",
+                "detail": "misplaced",
+                "source": str(root / "a.mkv"),
+                "dest": str(root / "b.mkv"),
+                "status": "pending",
+            },
+        ]
+    )
+    from plex_queue.library import Library
+
+    library = Library(tmp_path / "plex.db", [root])
+    library.copies = []
+    library.loaded = True
+    service = Service(
+        library,
+        search=None,
+        deluge=_NoDeluge(),
+        access=access,
+        roots=[root],
+        trash_dir=tmp_path / "trash",
+        tidy_ledger=tidy_ledger,
+        plex=_NoPlex(),
+        tidy_buckets=derive_buckets([root], movie_dirs=[root]),
+        plex_db=tmp_path / "plex.db",
+    )
+
+    report = service.tidy_apply("orphans", user_id=42)
+    assert "scanauto" in report
+    assert tidy_ledger.get("scanauto")["status"] == "done"
+    assert tidy_ledger.get("moveauto")["status"] == "pending"
+
+    # tidy_auto_orphans audits then applies scans; stub audit so moves stay put.
+    def _stub_tidy(user_id: int = 0, refresh: bool = True) -> str:
+        return "audited"
+
+    service.tidy = _stub_tidy  # type: ignore[method-assign]
+    tidy_ledger.replace_pending(
+        [
+            {
+                "id": "scanmore",
+                "kind": "scan",
+                "priority": 2,
+                "title": "More",
+                "detail": "orphan",
+                "source": str(orphan),
+                "dest": str(orphan),
+                "status": "pending",
+            },
+            {
+                "id": "moveauto",
+                "kind": "move",
+                "priority": 3,
+                "title": "Leave",
+                "detail": "misplaced",
+                "source": str(root / "a.mkv"),
+                "dest": str(root / "b.mkv"),
+                "status": "pending",
+            },
+        ]
+    )
+    auto_report = service.tidy_auto_orphans(user_id=42)
+    assert "scanmore" in auto_report
+    assert tidy_ledger.get("scanmore")["status"] == "done"
+    assert tidy_ledger.get("moveauto")["status"] == "pending"
+    # Idle auto with no pending scans stays silent (no Telegram note).
+    quiet = service.tidy_auto_orphans(user_id=42)
+    assert quiet == ""
+
+
 def _plex_versions(db: Path, rows):
     connection = sqlite3.connect(db)
     try:
@@ -1848,6 +2114,7 @@ def _config(tmp_path: Path, owner_id: int = 0) -> Config:
         import_margin=0,
         import_every=600,
         tidy_auto=False,
+        tidy_history_keep=2000,
         tidy_buckets={},
         guest_hourly_limit=5,
         guest_max_active=3,

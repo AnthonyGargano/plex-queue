@@ -72,6 +72,7 @@ class Config:
     import_margin: int
     import_every: int
     tidy_auto: bool
+    tidy_history_keep: int
     tidy_buckets: dict[str, tuple[Path, ...]]
     guest_hourly_limit: int
     guest_max_active: int
@@ -167,6 +168,7 @@ def load_config(path: Path | str | None = None) -> Config:
         import_margin=int(margin_gb * 1024 ** 3),
         import_every=every * 60,
         tidy_auto=bool(tidy.get("auto") or False),
+        tidy_history_keep=max(50, _int_setting(tidy.get("history_keep"), 2000)),
         tidy_buckets=derive_buckets(roots, movie_dirs, show_dirs, explicit),
         guest_hourly_limit=max(1, _int_setting(telegram.get("guest_hourly_limit"), 5)),
         # 0 is a real value here: it turns the per-guest active cap off.

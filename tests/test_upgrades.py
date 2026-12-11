@@ -536,6 +536,7 @@ def _config(tmp_path: Path, owner_id: int = 0) -> Config:
         import_margin=0,
         import_every=600,
         tidy_auto=False,
+        tidy_history_keep=2000,
         tidy_buckets={},
         guest_hourly_limit=5,
         guest_max_active=3,

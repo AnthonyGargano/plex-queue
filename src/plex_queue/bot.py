@@ -80,8 +80,11 @@ OWNER_HELP = """\
 /drop <id>  move that old copy to the Recycle Bin (Windows)
 /keep <id>  leave the old copy and clear it from the list
 /tidy  audit library (duplicates, orphans, misplaced, release-junk renames)
+/tidy list moves|renames|dupes|weak|orphans  browse ledger (same indexes as apply)
+/tidy moves   /tidy renames   /tidy dupes   /tidy weak  (list shorthand)
 /tidy apply <id>  run one proposed fix
 /tidy apply dupes  trash strong (Plex-linked) duplicates
+/tidy apply weak 20  trash weak title-only duplicates
 /tidy apply renames 50   /tidy apply moves 1-20
 /tidy apply renames all  /tidy skip renames all
 /tidy orphans  ask Plex to scan orphan folders
@@ -430,10 +433,17 @@ def build_application(
             if not rest:
                 await reply(
                     update,
-                    "Usage: /tidy skip <id>\n/tidy skip renames all",
+                    "Usage: /tidy skip <id>\n/tidy skip renames all\n/tidy skip weak all",
                 )
                 return
             await reply(update, await _work(lambda: service.tidy_skip(rest, uid), tidy=True))
+            return
+        if verb in {"list", "ls", "show"}:
+            await reply(update, await _work(lambda: service.tidy_list(rest, uid), tidy=True))
+            return
+        if verb in {"moves", "renames", "dupes", "weak"}:
+            needle = " ".join(part for part in [verb, rest] if part).strip()
+            await reply(update, await _work(lambda: service.tidy_list(needle, uid), tidy=True))
             return
         if verb in {"orphans", "orphan"}:
             await reply(update, "Working on orphan scans...")
@@ -449,8 +459,13 @@ def build_application(
         await reply(
             update,
             "Usage: /tidy\n"
+            "/tidy list moves\n"
+            "/tidy list renames 41-80\n"
+            "/tidy list dupes|weak|orphans\n"
+            "/tidy moves   /tidy renames   /tidy dupes   /tidy weak\n"
             "/tidy apply <id>\n"
             "/tidy apply dupes\n"
+            "/tidy apply weak 20\n"
             "/tidy apply renames 50\n"
             "/tidy apply moves 1-20\n"
             "/tidy orphans\n"

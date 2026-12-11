@@ -30,15 +30,49 @@ def parse_batch(needle: str) -> tuple[str | None, str]:
 
     Returns ``(None, original)`` when this is a single action id, not a batch.
     """
+    kind, selector, _confidence = parse_batch_ex(needle)
+    return kind, selector
+
+
+def parse_batch_ex(needle: str) -> tuple[str | None, str, str | None]:
+    """Split a batch token into kind, selector, and optional confidence filter.
+
+    ``confidence`` is ``plex`` for ``dupes``, ``weak`` for ``weak``, otherwise
+    ``None`` (all rows of that kind). Returns ``(None, original, None)`` for a
+    single action id.
+    """
     text = (needle or "").strip()
     if not text:
-        return None, ""
+        return None, "", None
     parts = text.split(None, 1)
-    mapped = KIND_WORDS.get(parts[0].lower())
-    if mapped is None:
-        return None, text
+    word = parts[0].lower()
     selector = parts[1].strip() if len(parts) > 1 else ""
-    return mapped, selector
+    if word == "weak":
+        return "trash", selector, "weak"
+    if word in {"dupes", "duplicates"}:
+        return "trash", selector, "plex"
+    mapped = KIND_WORDS.get(word)
+    if mapped is None:
+        return None, text, None
+    return mapped, selector, None
+
+
+def filter_confidence(rows: list[dict], confidence: str | None) -> list[dict]:
+    """Keep trash rows matching ``plex`` / ``weak``, or all rows when unset."""
+    if not confidence:
+        return list(rows)
+    wanted = str(confidence).strip().lower()
+    if wanted == "plex":
+        return [
+            row for row in rows
+            if str(row.get("confidence") or "plex") == "plex"
+        ]
+    if wanted == "weak":
+        return [
+            row for row in rows
+            if str(row.get("confidence") or "") == "weak"
+        ]
+    return list(rows)
 
 
 def select_rows(rows: list[dict], selector: str) -> tuple[list[dict], str | None]:

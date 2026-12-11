@@ -82,7 +82,11 @@ def main(argv: list[str] | None = None) -> None:
     search = _Search(config, deluge)
     access = Access(config)
     ledger = Ledger(config.data_dir / "imports.json", secret=config.setup_secret)
-    tidy_ledger = TidyLedger(config.data_dir / "tidy.json", secret=config.setup_secret)
+    tidy_ledger = TidyLedger(
+        config.data_dir / "tidy.json",
+        secret=config.setup_secret,
+        history_keep=config.tidy_history_keep,
+    )
     from plex_queue.request_log import RequestOutcomeLog
 
     outcomes_log = RequestOutcomeLog(config.data_dir / "request_outcomes.jsonl")
@@ -118,6 +122,13 @@ def main(argv: list[str] | None = None) -> None:
             config.data_dir / "subs_state.json",
             config.setup_secret,
         )
+    owner_for_auto = access.owner_id or config.owner_id or 0
+
+    def _tidy_auto_hook():
+        if not config.tidy_auto or not owner_for_auto:
+            return ""
+        return service.tidy_auto_orphans(owner_for_auto)
+
     importer = Importer(
         deluge=deluge,
         ledger=ledger,
@@ -144,6 +155,7 @@ def main(argv: list[str] | None = None) -> None:
         booster=lambda: service.boost_stuck(only_when_added=True),
         buckets=config.tidy_buckets,
         subs_worker=subs_worker,
+        tidy_auto=_tidy_auto_hook if config.tidy_auto else None,
     )
     app = build_application(
         config, service, access, importer, address, subs_worker=subs_worker,
@@ -177,7 +189,11 @@ def _owner_service(config) -> tuple[Service, int]:
     if not owner:
         raise SystemExit("Set telegram.owner_id (or /claim) before using owner CLI commands.")
     ledger = Ledger(config.data_dir / "imports.json", secret=config.setup_secret)
-    tidy_ledger = TidyLedger(config.data_dir / "tidy.json", secret=config.setup_secret)
+    tidy_ledger = TidyLedger(
+        config.data_dir / "tidy.json",
+        secret=config.setup_secret,
+        history_keep=config.tidy_history_keep,
+    )
     plex = PlexScan(config.plex_db, read_plex_token)
 
     class _NoDeluge:
@@ -206,7 +222,7 @@ def _owner_service(config) -> tuple[Service, int]:
 
 
 def tidy_cli(config, argv: list[str] | None = None) -> None:
-    """Owner-facing local tidy without Telegram: audit / apply / skip."""
+    """Owner-facing local tidy without Telegram: audit / list / apply / skip."""
     argv = list(argv or [])
     service, owner = _owner_service(config)
     if not argv:
@@ -225,6 +241,13 @@ def tidy_cli(config, argv: list[str] | None = None) -> None:
             raise SystemExit("Usage: python -m plex_queue tidy skip <id>")
         print(service.tidy_skip(rest, owner))
         return
+    if verb in {"list", "ls", "show"}:
+        print(service.tidy_list(rest, owner))
+        return
+    if verb in {"moves", "renames", "dupes", "weak"}:
+        needle = " ".join(part for part in [verb, rest] if part).strip()
+        print(service.tidy_list(needle, owner))
+        return
     if verb in {"refresh", "audit"}:
         print(service.tidy(owner, refresh=True))
         return
@@ -233,7 +256,8 @@ def tidy_cli(config, argv: list[str] | None = None) -> None:
         return
     raise SystemExit(
         "Usage: python -m plex_queue tidy\n"
-        "       python -m plex_queue tidy apply <id|dupes|orphans>\n"
+        "       python -m plex_queue tidy list moves|renames|dupes|weak|orphans\n"
+        "       python -m plex_queue tidy apply <id|dupes|weak|orphans|…>\n"
         "       python -m plex_queue tidy last\n"
         "       python -m plex_queue tidy skip <id>"
     )
@@ -354,10 +378,6 @@ def check(config) -> None:
         problems.append(
             "deluge.ssh.allow_tofu is true (MITM risk on first pin); prefer ssh-keyscan, then set false."
         )
-    if config.tidy_auto:
-        problems.append(
-            "tidy.auto is true but auto-apply is not wired; leave it false until automation ships."
-        )
     if problems:
         print("Deluge was not contacted:")
         for problem in problems:
@@ -381,8 +401,8 @@ def _boot(config, address: GuestAddress | None = None) -> None:
             "verify fingerprints, then set allow_tofu: false"
         )
     if config.tidy_auto:
-        logging.warning(
-            "tidy.auto is set but unused; owner-confirmed /tidy apply remains required"
+        logging.info(
+            "tidy.auto enabled: orphan Plex scans will run after each successful import cycle"
         )
     logging.info("Checking %s", config.vm_name)
     try:

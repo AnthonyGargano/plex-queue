@@ -48,12 +48,29 @@ from plex_queue.tidy import (
     apply_action,
     audit,
     format_apply_result,
+    format_kind_report,
     format_report,
     upgrade_replace_paths,
 )
-from plex_queue.tidy_select import parse_batch, select_rows
+from plex_queue.tidy_select import filter_confidence, parse_batch_ex, select_rows
 from plex_queue.upgrades import RECYCLE_BIN, move_to_trash, path_key
 import shutil
+
+def _tidy_kind_label(kind: str, confidence: str | None = None) -> str:
+    """Owner-facing batch token for a tidy kind (+ optional trash confidence)."""
+    if kind == "trash":
+        if confidence == "weak":
+            return "weak"
+        if confidence == "plex":
+            return "dupes"
+        return "dupes/weak"
+    return {
+        "move": "moves",
+        "rename": "renames",
+        "scan": "orphans",
+        "report": "reports",
+    }.get(kind, kind or "actions")
+
 
 RECENT_WINDOWS = {
     "day": (timedelta(hours=24), "24 hours"),
@@ -1537,6 +1554,72 @@ class Service:
                 audited_at=self.tidy_ledger.audited_at(),
             )
 
+    def tidy_list(self, needle: str, user_id: int = 0) -> str:
+        """Browse pending actions for one kind from the ledger (no re-audit)."""
+        if self.access is None or not self.access.is_owner(user_id):
+            return "Only the owner can do that."
+        if self.tidy_ledger is None:
+            return "Tidy review is not set up."
+        text = (needle or "").strip()
+        if not text:
+            return (
+                "Usage: /tidy list moves\n"
+                "/tidy list renames 41-80\n"
+                "/tidy list dupes\n"
+                "/tidy list weak\n"
+                "/tidy list orphans\n"
+                "Shorthand: /tidy moves   /tidy renames   /tidy dupes   /tidy weak"
+            )
+        with self._lock:
+            kind, selector, confidence = parse_batch_ex(text)
+            if kind is None:
+                return (
+                    "Unknown tidy list kind.\n"
+                    "Use: moves | renames | dupes | weak | orphans"
+                )
+            # Match apply indexes: bare trash defaults to plex-linked dupes.
+            conf = confidence
+            if kind == "trash" and conf is None:
+                conf = "plex"
+            rows = self.tidy_ledger.pending({kind})
+            rows = filter_confidence(rows, conf)
+            label = _tidy_kind_label(kind, conf)
+            if not rows:
+                return format_kind_report(
+                    [],
+                    kind_label=label,
+                    audited_at=self.tidy_ledger.audited_at(),
+                )
+            total = len(rows)
+            if (selector or "").strip():
+                chosen, error = select_rows(rows, selector)
+                if error:
+                    return error
+                id_to_index = {
+                    str(row.get("id") or ""): index
+                    for index, row in enumerate(rows, start=1)
+                }
+                indexes = [
+                    id_to_index.get(str(row.get("id") or ""), offset)
+                    for offset, row in enumerate(chosen, start=1)
+                ]
+                return format_kind_report(
+                    chosen,
+                    kind_label=label,
+                    audited_at=self.tidy_ledger.audited_at(),
+                    total=total,
+                    selector=selector.strip(),
+                    indexes=indexes,
+                    limit=max(40, len(chosen)),
+                )
+            return format_kind_report(
+                rows,
+                kind_label=label,
+                audited_at=self.tidy_ledger.audited_at(),
+                total=total,
+                limit=40,
+            )
+
     def tidy_apply(self, needle: str, user_id: int = 0) -> str:
         if self.access is None or not self.access.is_owner(user_id):
             return "Only the owner can do that."
@@ -1547,6 +1630,7 @@ class Service:
             return (
                 "Usage: /tidy apply <id>\n"
                 "/tidy apply dupes\n"
+                "/tidy apply weak 20\n"
                 "/tidy orphans\n"
                 "/tidy apply renames 50\n"
                 "/tidy apply moves 1-20\n"
@@ -1554,9 +1638,14 @@ class Service:
                 "Selectors: 50 | 1-100 | 1:50 | 1,5,987 | s01 | s01:05 | all"
             )
         with self._lock:
-            kind, selector = parse_batch(text)
+            kind, selector, confidence = parse_batch_ex(text)
             if kind is not None:
-                return self._tidy_apply_many({kind}, user_id, selector=selector)
+                return self._tidy_apply_many(
+                    {kind},
+                    user_id,
+                    selector=selector,
+                    confidence=confidence,
+                )
             action_id, row, error = self.tidy_ledger.find(
                 text.lower(), {"pending", "blocked"},
             )
@@ -1637,12 +1726,18 @@ class Service:
             return (
                 "Usage: /tidy skip <id>\n"
                 "/tidy skip renames all\n"
-                "/tidy skip moves 1-50"
+                "/tidy skip moves 1-50\n"
+                "/tidy skip weak all"
             )
         with self._lock:
-            kind, selector = parse_batch(text)
+            kind, selector, confidence = parse_batch_ex(text)
             if kind is not None:
-                return self._tidy_skip_many({kind}, user_id, selector=selector)
+                return self._tidy_skip_many(
+                    {kind},
+                    user_id,
+                    selector=selector,
+                    confidence=confidence,
+                )
             action_id, row, error = self.tidy_ledger.find(
                 text.lower(), {"pending", "blocked", "failed"},
             )
@@ -1659,30 +1754,99 @@ class Service:
             )
             return f"Skipped {action_id} ({title})."
 
+    def tidy_auto_orphans(self, user_id: int = 0) -> str:
+        """Audit then apply pending orphan scans only (for tidy.auto after import).
+
+        Returns an empty string when nothing was applied so idle import ticks
+        do not Telegram-ping the owner.
+        """
+        if self.access is None or not self.access.is_owner(user_id):
+            return "Only the owner can do that."
+        if self.tidy_ledger is None:
+            return "Tidy review is not set up."
+        started = timed()
+        try:
+            self.tidy(user_id=user_id, refresh=True)
+            pending = len(self.tidy_ledger.pending({"scan"}))
+            if pending == 0:
+                emit(
+                    "tidy.auto",
+                    status="ok",
+                    pending_scans=0,
+                    applied=0,
+                    user_id=user_id,
+                    duration_ms=duration_ms(started),
+                )
+                return ""
+            report = self.tidy_apply("orphans", user_id=user_id)
+            applied = 0
+            failed = 0
+            # "Applied N action(s), M failed (of …)."
+            if "Applied " in report:
+                try:
+                    applied = int(report.split("Applied ", 1)[1].split(" ", 1)[0])
+                except (IndexError, ValueError):
+                    applied = 0
+            if " failed" in report:
+                try:
+                    failed = int(
+                        report.split(" action(s), ", 1)[1].split(" failed", 1)[0]
+                    )
+                except (IndexError, ValueError):
+                    failed = 1 if "Failed:" in report else 0
+            emit(
+                "tidy.auto",
+                status="ok" if failed == 0 else "partial",
+                pending_scans=pending,
+                applied=applied,
+                failed=failed,
+                user_id=user_id,
+                duration_ms=duration_ms(started),
+            )
+            # Silence true no-ops only; surface failures so Plex-down loops are visible.
+            if applied <= 0 and failed <= 0 and "Failed:" not in report:
+                return ""
+            return report
+        except Exception as exc:
+            emit(
+                "tidy.auto",
+                status="failed",
+                error=public_error(exc),
+                user_id=user_id,
+                duration_ms=duration_ms(started),
+            )
+            log.exception("tidy.auto orphan scan failed")
+            return f"tidy.auto failed: {public_error(exc)}"
+
     def _tidy_apply_many(
-        self, kinds: set[str], user_id: int, *, selector: str = "",
+        self,
+        kinds: set[str],
+        user_id: int,
+        *,
+        selector: str = "",
+        confidence: str | None = None,
     ) -> str:
         rows = self.tidy_ledger.pending(kinds)
-        # Bulk dupes only apply Plex-linked matches; weak title hits are id-only.
-        if kinds == {"trash"}:
-            rows = [
-                row for row in rows
-                if str(row.get("confidence") or "plex") == "plex"
-            ]
+        # Bulk trash without an explicit filter stays Plex-linked only.
+        conf = confidence
+        if kinds == {"trash"} and conf is None:
+            conf = "plex"
+        rows = filter_confidence(rows, conf)
+        label = _tidy_kind_label(next(iter(kinds)), conf)
         # Large move/rename batches require an explicit selector (count/range/all).
         if kinds & {"move", "rename"} and not (selector or "").strip():
             return (
-                f"Pending {next(iter(kinds))} actions: {len(rows)}.\n"
+                f"Pending {label} actions: {len(rows)}.\n"
                 "Pass a selector so this is intentional, e.g.\n"
-                f"/tidy apply {next(iter(kinds))}s 50\n"
-                f"/tidy apply {next(iter(kinds))}s 1-100\n"
-                f"/tidy apply {next(iter(kinds))}s all"
+                f"/tidy apply {label} 50\n"
+                f"/tidy apply {label} 1-100\n"
+                f"/tidy apply {label} all"
             )
         chosen, error = select_rows(rows, selector)
         if error:
             return error
         if not chosen:
-            return f"No pending {'/'.join(sorted(kinds))} actions."
+            return f"No pending {label} actions."
         started = timed()
         ok = 0
         failed = 0
@@ -1725,6 +1889,8 @@ class Service:
             if self.library is not None and kinds & {"move", "rename", "trash"}:
                 # One stale-mark after the batch — not after every file.
                 self.library.invalidate()
+            if ok + failed >= 25:
+                self.tidy_ledger.prune_history()
         emit(
             "tidy.apply_batch",
             status=(
@@ -1732,6 +1898,7 @@ class Service:
                 else ("ok" if failed == 0 else "partial")
             ),
             kinds=sorted(kinds),
+            confidence=conf or "",
             selector=selector or "all",
             requested=len(chosen),
             ok=ok,
@@ -1761,30 +1928,41 @@ class Service:
         return report
 
     def _tidy_skip_many(
-        self, kinds: set[str], user_id: int, *, selector: str = "",
+        self,
+        kinds: set[str],
+        user_id: int,
+        *,
+        selector: str = "",
+        confidence: str | None = None,
     ) -> str:
         rows = self.tidy_ledger.pending(kinds)
+        conf = confidence
+        if kinds == {"trash"} and conf is None:
+            conf = "plex"
+        rows = filter_confidence(rows, conf)
+        label = _tidy_kind_label(next(iter(kinds)), conf)
         if kinds & {"move", "rename"} and not (selector or "").strip():
             return (
-                f"Pending {next(iter(kinds))} actions: {len(rows)}.\n"
-                "Pass a selector, e.g. /tidy skip renames all"
+                f"Pending {label} actions: {len(rows)}.\n"
+                f"Pass a selector, e.g. /tidy skip {label} all"
             )
         chosen, error = select_rows(rows, selector)
         if error:
             return error
         if not chosen:
-            return f"No pending {'/'.join(sorted(kinds))} actions to skip."
+            return f"No pending {label} actions to skip."
         for row in chosen:
             self.tidy_ledger.mark(str(row.get("id") or ""), status="skipped")
         emit(
             "tidy.skip_batch",
             status="ok",
             kinds=sorted(kinds),
+            confidence=conf or "",
             selector=selector or "all",
             count=len(chosen),
             user_id=user_id,
         )
-        return f"Skipped {len(chosen)} {'/'.join(sorted(kinds))} action(s)."
+        return f"Skipped {len(chosen)} {label} action(s)."
 
     def _upgrade_paths(self) -> set[str]:
         if self.ledger is None:

@@ -18,11 +18,12 @@ Other people can request titles after you `/allow` their Telegram id. Only the o
 
 ## Library tidy
 
-The owner can `/tidy` (or CLI `python -m plex_queue tidy`) to audit existing library files across all roots. Fixes are **propose-and-confirm** — nothing moves or trashes until you apply.
+The owner can `/tidy` (or CLI `python -m plex_queue tidy`) to audit existing library files across all roots. Trash/move/rename are **propose-and-confirm**. With `tidy.auto: true`, orphan **scans** may run unattended after a successful import cycle — never trash/move/rename.
 
 | Kind | What it does |
 |------|----------------|
 | **dupes** | Keep the best copy (height, then size); trash strong Plex-linked losers to the Recycle Bin |
+| **weak** | Same trash flow for weak title-only duplicate hits (separate from `/tidy apply dupes`) |
 | **scan / orphans** | Ask Plex to scan folders that have files on disk but not in the Plex index |
 | **move** | Relocate misplaced titles onto the matching bucket (movies, kids, anime, documentary, standup, …) |
 | **rename** | Clean **release-junk movie folders** only (e.g. `Title (2024) [1080p] [YTS.MX]` → `Title (2024)`), keeping the original filename |
@@ -41,24 +42,34 @@ The owner can `/tidy` (or CLI `python -m plex_queue tidy`) to audit existing lib
 - Do not yank show extras / holiday episodes into movies or christmas just because of a title keyword.
 - Standup classification is narrow (person + special patterns); comedy movies are not auto-filed as standup.
 
-### Apply / skip
+### List / apply / skip
+
+Kind lists browse the ledger **without** re-auditing. Indexes match apply for that kind (priority then id).
 
 ```text
+/tidy list moves
+/tidy list renames 41-80
+/tidy list dupes
+/tidy list weak
+/tidy list orphans
+/tidy moves                  # list shorthand (also renames/dupes/weak)
 /tidy apply <id>
 /tidy apply dupes
-/tidy apply orphans          # or: tidy apply orphans
+/tidy apply weak 20
+/tidy orphans                # apply orphan scans (list with: /tidy list orphans)
 /tidy apply renames 50
 /tidy apply moves 1-20
 /tidy last                   # re-show the last apply report
 /tidy skip <id>
 /tidy skip renames all
+/tidy skip weak all
 ```
 
 Batch apply replies list each done/failed action (not only the counts). `/tidy last` re-shows that report.
 
 Selectors: `50` | `1-100` | `1:50` | `1,5,987` | `s01` | `s01:05` | `s01e03` | `all`
 
-Skipped and completed action ids stay sticky across re-audits so dismissed work does not come back with the same id.
+Skipped and completed action ids stay sticky across re-audits so dismissed work does not come back with the same id. `tidy.history_keep` (default 2000) prunes older sticky done/skipped rows; done **moves** are always retained for recovery.
 
 ## Plex refresh
 
@@ -86,7 +97,9 @@ Do not put your user profile (e.g. `C:\Users\…`) in a Plex library path — fu
 .\.venv\Scripts\python.exe -m plex_queue              # run the bot
 .\.venv\Scripts\python.exe -m plex_queue check        # connectivity / library smoke test
 .\.venv\Scripts\python.exe -m plex_queue tidy         # audit (requires telegram.owner_id)
+.\.venv\Scripts\python.exe -m plex_queue tidy list moves
 .\.venv\Scripts\python.exe -m plex_queue tidy apply renames 50
+.\.venv\Scripts\python.exe -m plex_queue tidy apply weak 20
 .\.venv\Scripts\python.exe -m plex_queue tidy apply orphans
 .\.venv\Scripts\python.exe -m plex_queue tidy skip renames all
 .\.venv\Scripts\python.exe -m plex_queue refresh      # full Plex refresh + progress

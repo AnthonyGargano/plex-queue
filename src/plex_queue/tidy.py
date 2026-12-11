@@ -766,7 +766,8 @@ def format_report(
         lines.append(f"Blocked/report-only: {blocked}")
     lines.append(
         "Owner commands: /tidy apply <id>   /tidy skip <id>\n"
-        "/tidy apply dupes   /tidy orphans   /tidy last\n"
+        "/tidy list moves   /tidy list renames 41-80   /tidy list dupes|weak\n"
+        "/tidy apply dupes   /tidy apply weak 20   /tidy orphans   /tidy last\n"
         "/tidy apply renames 50   /tidy apply moves 1-20\n"
         "/tidy apply renames 1,5,9   /tidy skip renames all\n"
         "Selectors: 50 | 1-100 | 1:50 | 1,5,987 | s01 | s01:05 | s01e03 | all"
@@ -796,12 +797,63 @@ def format_report(
             parts.append(f"{blocked_rest} blocked")
         detail = ", ".join(parts) if parts else "actions"
         lines.append(
-            f"…and {extra} more ({detail}; showing first {limit} — "
-            f"use apply moves 1-20 / renames 50; indexes continue on re-audit)"
+            f"…and {extra} more ({detail}; showing first {limit}). "
+            "Browse with matching apply indexes: "
+            "/tidy list moves   /tidy list renames 41-80   /tidy list dupes"
         )
     if notes:
         lines.append("")
         lines.extend(notes)
+    return "\n".join(lines)
+
+
+def format_kind_report(
+    actions: list[dict] | list[Action],
+    *,
+    kind_label: str,
+    audited_at: str | None = None,
+    limit: int = 40,
+    total: int | None = None,
+    selector: str = "",
+    indexes: list[int] | None = None,
+) -> str:
+    """Number pending rows in list order (same 1-based indexes as apply)."""
+    rows = [
+        action.as_row() if isinstance(action, Action) else dict(action)
+        for action in actions
+    ]
+    label = str(kind_label or "actions").strip() or "actions"
+    apply_token = label.split()[0]
+    shown_total = int(total) if total is not None else len(rows)
+    if not rows:
+        stamp = f" (audited {audited_at})" if audited_at else ""
+        return f"No pending {label}{stamp}."
+    lines = []
+    if audited_at:
+        lines.append(f"Tidy audit {audited_at}")
+    scope = f" ({selector})" if selector else ""
+    lines.append(f"Pending {label}{scope}: {shown_total}")
+    lines.append(
+        f"Indexes match /tidy apply {apply_token} <selector>. "
+        f"Example: /tidy apply {apply_token} 1-20"
+    )
+    page = rows[:limit]
+    for offset, row in enumerate(page):
+        if indexes is not None and offset < len(indexes):
+            index = int(indexes[offset])
+        else:
+            index = offset + 1
+        lines.append(_action_line(row, index=index))
+    if len(rows) > limit:
+        lines.append(
+            f"…showing first {limit} of {len(rows)} in this page. "
+            f"Try /tidy list {apply_token} 41-80"
+        )
+    elif shown_total > len(rows):
+        lines.append(
+            f"…showing {len(rows)} of {shown_total}. "
+            f"Pass a selector to page, e.g. /tidy list {apply_token} 41-80"
+        )
     return "\n".join(lines)
 
 
@@ -958,8 +1010,8 @@ def _duplicate_actions(
             if not _duplicate_pair_ok(winner.path, loser.path):
                 continue
             covered.add(loser_key)
-            # Title-only matches can collide; keep pending but mark weak so
-            # /tidy apply dupes skips them unless the owner targets the id.
+            # Title-only matches can collide; mark weak so /tidy apply dupes
+            # skips them. Owner can review via /tidy list weak / apply weak.
             actions.append(
                 Action(
                     id=action_id("trash", loser.path, winner.path),
@@ -969,7 +1021,7 @@ def _duplicate_actions(
                     detail=(
                         f"WEAK title match (not same Plex item). Keep {winner.height}p "
                         f"({Path(winner.path).name}), trash {loser.height}p. "
-                        "Apply by id only after you confirm."
+                        "Review with /tidy list weak; apply via /tidy apply weak …"
                     ),
                     source=loser.path,
                     keep=winner.path,

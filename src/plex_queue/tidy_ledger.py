@@ -14,9 +14,10 @@ log = logging.getLogger(__name__)
 class TidyLedger:
     """Persist proposed tidy actions in data/tidy.json."""
 
-    def __init__(self, path: Path, secret: str = ""):
+    def __init__(self, path: Path, secret: str = "", *, history_keep: int = 2000):
         self.path = path
         self._secret = str(secret or "")
+        self._history_keep = max(50, int(history_keep or 2000))
         self._lock = threading.Lock()
         self._data: dict | None = None
         self._dirty = False
@@ -48,6 +49,7 @@ class TidyLedger:
             data["actions"] = merged
             data["audited_at"] = utc_now_iso()
             self._dirty = True
+            self._prune_history_unlocked(self._history_keep)
             self._flush_unlocked()
 
     def cancel_related(self, source: str | None, *, except_id: str | None = None) -> int:
@@ -183,6 +185,56 @@ class TidyLedger:
     def flush(self) -> None:
         with self._lock:
             self._flush_unlocked()
+
+    def prune_history(self, keep: int | None = None) -> int:
+        """Drop oldest sticky done/skipped rows; always keep done moves for recovery."""
+        with self._lock:
+            before = len(self._ensure().get("actions") or {})
+            self._prune_history_unlocked(keep if keep is not None else self._history_keep)
+            after = len(self._ensure().get("actions") or {})
+            if self._dirty:
+                self._flush_unlocked()
+            return max(0, before - after)
+
+    def _prune_history_unlocked(self, keep: int) -> None:
+        data = self._ensure()
+        actions = data.get("actions") or {}
+        sticky: list[tuple[str, dict]] = []
+        open_rows: dict[str, dict] = {}
+        for key, row in actions.items():
+            status = row.get("status")
+            if status in {"done", "skipped"}:
+                sticky.append((key, dict(row)))
+            else:
+                open_rows[key] = dict(row)
+        if len(sticky) <= keep:
+            return
+
+        def _stamp(item: tuple[str, dict]) -> str:
+            row = item[1]
+            return str(row.get("updated_at") or row.get("audited_at") or "")
+
+        must_keep = [
+            item for item in sticky
+            if item[1].get("status") == "done" and item[1].get("kind") == "move"
+        ]
+        optional = [
+            item for item in sticky
+            if not (item[1].get("status") == "done" and item[1].get("kind") == "move")
+        ]
+        must_keep.sort(key=_stamp, reverse=True)
+        optional.sort(key=_stamp, reverse=True)
+        # Always keep done moves for recovery; fill leftover budget with newest others.
+        remaining = max(0, int(keep) - len(must_keep))
+        kept = {key: row for key, row in must_keep}
+        for key, row in optional[:remaining]:
+            kept[key] = row
+        merged = dict(kept)
+        merged.update(open_rows)
+        if len(merged) >= len(actions):
+            return
+        data["actions"] = merged
+        self._dirty = True
 
     def _ensure(self) -> dict:
         if self._data is None:

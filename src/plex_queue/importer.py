@@ -65,6 +65,7 @@ class Importer:
         booster=None,
         buckets=None,
         subs_worker=None,
+        tidy_auto=None,
     ):
         self.deluge = deluge
         self.ledger = ledger
@@ -90,6 +91,8 @@ class Importer:
         self.booster = booster
         # Optional SubsWorker for English sidecar downloads after import.
         self.subs_worker = subs_worker
+        # Optional callable() -> str: after a successful cycle, apply orphan scans only.
+        self.tidy_auto = tidy_auto
         if download_roots is None:
             self.download_roots = ("/home/ttt/Downloads",)
         else:
@@ -260,6 +263,15 @@ class Importer:
                 boost_note = f"Auto-boost failed: {public_error(exc)}"
             if boost_note:
                 notes.append(boost_note)
+        if self.tidy_auto is not None:
+            try:
+                tidy_note = self.tidy_auto()
+            except Exception as exc:
+                # Never raise into import; orphan auto-apply failures stay in the ledger.
+                log.exception("tidy.auto failed")
+                tidy_note = f"tidy.auto failed: {public_error(exc)}"
+            if tidy_note:
+                notes.append(tidy_note)
         self._note_plex_arrivals()
         self._publish_backlog()
         # Idle upgrade backlog is for /upgrades — do not ping every timer tick.

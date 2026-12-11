@@ -82,11 +82,11 @@ import:
     - 'E:\Shows'
 
 # Library tidy (/tidy or: python -m plex_queue tidy).
-# Propose-and-confirm only: owner must apply before any move/trash/rename/scan.
+# Propose-and-confirm for trash/move/rename; owner must apply those.
 # Renames clean release-junk movie folders; they do not rewrite episode titles.
 # Moves trust specialized shelves (kids/anime/doc/standup/…) and avoid yanking extras.
-# auto is reserved for a future unattended apply path and is not wired yet —
-# leave false; setting true only logs a warning.
+# auto: true only auto-applies pending orphan Plex scans after a successful import
+# cycle — never unattended trash/move/rename.
 #
 # Full Plex rescan (owner): python -m plex_queue refresh   or Telegram /refresh
 # Local index only: /scan
@@ -113,6 +113,9 @@ otel:
 
 tidy:
   auto: false
+  # Cap sticky done/skipped history (newest first). Done moves are always kept
+  # for recovery even if that exceeds the cap.
+  history_keep: 2000
   # Optional. When omitted, buckets are derived from library.roots + import folders.
   # Prefer explicit buckets when roots use numbered names (Movies2 / Kids Movies2).
   # Kids classification uses Plex content rating + genres:

@@ -1,12 +1,37 @@
 from __future__ import annotations
 
-from plex_queue.tidy_select import parse_batch, select_rows
+from plex_queue.tidy_select import (
+    filter_confidence,
+    parse_batch,
+    parse_batch_ex,
+    select_rows,
+)
 
 
 def test_parse_batch_kinds():
     assert parse_batch("renames 1-50") == ("rename", "1-50")
     assert parse_batch("dupes") == ("trash", "")
     assert parse_batch("abcd1234") == (None, "abcd1234")
+
+
+def test_parse_batch_ex_confidence():
+    assert parse_batch_ex("dupes") == ("trash", "", "plex")
+    assert parse_batch_ex("weak 20") == ("trash", "20", "weak")
+    assert parse_batch_ex("duplicates all") == ("trash", "all", "plex")
+    assert parse_batch_ex("moves 1-20") == ("move", "1-20", None)
+    assert parse_batch_ex("orphans") == ("scan", "", None)
+    assert parse_batch_ex("scanabcd") == (None, "scanabcd", None)
+
+
+def test_filter_confidence_plex_vs_weak():
+    rows = [
+        {"id": "a", "confidence": "plex"},
+        {"id": "b", "confidence": "weak"},
+        {"id": "c"},  # default plex
+    ]
+    assert [row["id"] for row in filter_confidence(rows, "plex")] == ["a", "c"]
+    assert [row["id"] for row in filter_confidence(rows, "weak")] == ["b"]
+    assert [row["id"] for row in filter_confidence(rows, None)] == ["a", "b", "c"]
 
 
 def test_select_count_and_range():
