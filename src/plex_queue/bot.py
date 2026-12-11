@@ -22,11 +22,13 @@ from telegram.ext import (
 from plex_queue.access import Access
 from plex_queue.config import Config
 from plex_queue.deluge_remote import DelugeError
-from plex_queue.errors import public_error
+from plex_queue.errors import public_error, redact_paths
+from plex_queue.events import emit
 from plex_queue.imdb import infer_kind
-from plex_queue.service import Clarify, RequestBudget, Service
+from plex_queue.service import Clarify, FollowUp, RequestBudget, Service
 from plex_queue.titles import (
     all_of_me_title,
+    combine_follow_up,
     film_show_title,
     kind_word,
     parse_request,
@@ -36,9 +38,13 @@ from plex_queue.vm import GuestAddress, guest_answering
 log = logging.getLogger(__name__)
 
 HELP = """\
-Send a title, or an IMDB link such as https://www.imdb.com/title/tt0133093/
-
-A link tells me the exact movie or show. A bare title is looked up; I ask movie or TV show only when it could be either. Saying TV show (or all/every seasons) fills missing seasons. A season or episode, like S01 or S01E03, queues that season only.
+How to ask
+• Title alone: Inception — I ask Movie or TV show when it could be either
+• Movie: Inception movie
+• Whole show (fill missing seasons): The Office tv show
+• One season: The Office S01   or   The Office season 1
+• One episode: The Office S01E03
+• Surest: paste an IMDB link, such as https://www.imdb.com/title/tt0133093/
 
 /active  downloads in progress
 /queue   waiting, paused, and checking
@@ -86,6 +92,8 @@ Renames only strip movie release-junk folders; sample before renames all.
 /subs  English OpenSubtitles sidecar status
 /subs once  download one batch of missing English .en.srt files
 /boost  add one alternate magnet for a title stuck at 0% with no download
+/requests  recent request outcomes
+/requests fail  recent nothing/clarify/lookup failures
 When someone else queues a title, you get a message here: new, or replacing a lower-quality copy.
 /allow <id>  let someone request titles
 /deny <id>
@@ -160,7 +168,8 @@ def build_application(
     lookup_limiter = Limiter()  # loose guard on lookups of any outcome
     claim_user_limiter = Limiter()
     claim_global_limiter = Limiter()
-    pending: dict[int, str] = {}
+    pending: dict[int, str] = {}  # movie/TV clarify: base title
+    pending_follow: dict[int, FollowUp] = {}  # season / more-title follow-up
     app = Application.builder().token(config.token).build()
 
     def user_id(update: Update) -> int | None:
@@ -274,6 +283,7 @@ def build_application(
             return
         target = int(context.args[0])
         pending.pop(target, None)
+        pending_follow.pop(target, None)
         await reply(update, access.deny(target))
 
     async def users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -456,7 +466,15 @@ def build_application(
         uid = user_id(update) or 0
         chosen = kind_word(query)
         if chosen and uid in pending:
-            await _request(update, pending[uid], chosen)
+            base = pending.pop(uid)
+            pending_follow.pop(uid, None)
+            await _request(update, base, chosen)
+            return
+        follow = pending_follow.pop(uid, None)
+        if follow is not None:
+            pending.pop(uid, None)
+            combined = combine_follow_up(follow.query, follow.mode, query)
+            await _request(update, combined)
             return
         labeled = LABEL_REPLY.fullmatch(query.strip())
         if labeled and importer is not None and access.is_owner(uid):
@@ -474,6 +492,20 @@ def build_application(
             return
         kind, needle = parsed
         await _sort(update, kind, needle)
+
+    async def requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await allowed(update, owner_only=True):
+            return
+        args = [str(arg).lower() for arg in (context.args or [])]
+        failures_only = bool(args) and args[0] in {
+            "fail", "fails", "failed", "failure", "failures", "bad",
+        }
+        await reply(
+            update,
+            await _work(
+                lambda: service.recent_requests(failures_only=failures_only)
+            ),
+        )
 
     async def boost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await allowed(update, owner_only=True):
@@ -584,6 +616,8 @@ def build_application(
                 kind = inferred
             else:
                 pending[uid] = query.strip()
+                pending_follow.pop(uid, None)
+                _log_bot_clarify(service, query, uid, _person_name(update))
                 await reply(update, _clarify_text(query), CHOOSE)
                 return
             lookup_paid = True
@@ -623,9 +657,16 @@ def build_application(
         )
         if isinstance(result, Clarify):
             pending[uid] = result.query
+            pending_follow.pop(uid, None)
             await reply(update, result.text, CHOOSE)
             return
+        if isinstance(result, FollowUp):
+            pending_follow[uid] = result
+            pending.pop(uid, None)
+            await reply(update, result.text)
+            return
         pending.pop(uid, None)
+        pending_follow.pop(uid, None)
         await reply(update, result)
 
     def _guest_up() -> bool:
@@ -696,6 +737,7 @@ def build_application(
     app.add_handler(CommandHandler("import", import_cmd))
     app.add_handler(CommandHandler("subs", subs_cmd))
     app.add_handler(CommandHandler("boost", boost_cmd))
+    app.add_handler(CommandHandler("requests", requests_cmd))
     app.add_handler(CommandHandler("rm", rm))
     app.add_handler(CommandHandler("rmdata", rmdata))
     app.add_handler(CommandHandler("upgrades", upgrades))
@@ -732,6 +774,38 @@ def _clarify_text(query: str) -> str:
         shown = shown[:77] + "..."
     return (
         f'I couldn\'t tell whether "{shown}" is a movie or a TV show.\n'
-        "An IMDB link is the surest way. Paste one, such as "
-        "https://www.imdb.com/title/tt0133093/"
+        'Or send "Title movie", "Title tv show", "Title S01", or an IMDB link.'
     )
+
+
+def _log_bot_clarify(service: Service, query: str, user_id: int, requester: str) -> None:
+    """Record movie/TV clarifies that never reach Service.request."""
+    raw = " ".join(redact_paths(str(query or "")).split())
+    if len(raw) > 200:
+        raw = raw[:199] + "…"
+    title = " ".join(redact_paths(str(query or "")).split())
+    if len(title) > 120:
+        title = title[:119] + "…"
+    emit(
+        "request",
+        status="clarify",
+        outcome="clarify",
+        title=title or None,
+        query=raw or None,
+        user_id=user_id or None,
+        requester=requester or None,
+        queued=0,
+    )
+    outcomes = getattr(service, "outcomes_log", None)
+    if outcomes is None:
+        return
+    try:
+        outcomes.record(
+            outcome="clarify",
+            query=raw or title or "",
+            title=title or None,
+            user_id=user_id or None,
+            queued=0,
+        )
+    except Exception:
+        log.warning("request outcome log failed", exc_info=True)

@@ -13,7 +13,7 @@ from plex_queue.models import Copy, Hit, Torrent, pick_for_removal
 from plex_queue.library import Library, copy_from_file
 from plex_queue.search import matching_hits
 from plex_queue.imdb import Identity, collection_from_rows
-from plex_queue.service import Clarify, Service
+from plex_queue.service import Clarify, FollowUp, Service
 from plex_queue.titles import parse_request
 
 
@@ -451,7 +451,8 @@ def test_picking_tv_show_for_all_of_me_stays_a_single_title():
             return []
 
     text = Service(library, Search(), _Deluge()).request("all of me", kind="show")
-    assert text == "Nothing matched that title."
+    assert "Nothing matched" in text
+    assert "all of me" in text.casefold()
     assert queries
     assert not any("S0" in q for q in queries)
     assert "season" not in text.lower()
@@ -533,8 +534,32 @@ def test_a_bare_title_asks_movie_or_show_and_does_not_search():
         "example story", kind_lookup=lambda _query: None,
     )
     assert isinstance(result, Clarify)
-    assert "IMDB" in result.text
+    assert "IMDB" in result.text or "tv show" in result.text.casefold()
     assert result.query == "example story"
+
+
+def test_short_title_and_show_without_season_ask_for_follow_up():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = []
+
+    class Search:
+        def search(self, query, match_as=None):
+            raise AssertionError(query)
+
+    short = Service(library, Search(), _Deluge()).request("ab", kind="movie")
+    assert isinstance(short, FollowUp)
+    assert short.mode == "title"
+    assert "bit more" in short.text.casefold()
+
+    # brief=True skips the all-seasons fill, so we ask for a season instead.
+    season = Service(library, Search(), _Deluge()).request(
+        "Example Show", kind="show", brief=True,
+    )
+    assert isinstance(season, FollowUp)
+    assert season.mode == "season"
+    assert "season" in season.text.casefold()
+    assert season.query.casefold() == "example show"
 
 
 def test_a_clear_kind_lookup_skips_the_question():

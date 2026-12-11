@@ -83,6 +83,9 @@ def main(argv: list[str] | None = None) -> None:
     access = Access(config)
     ledger = Ledger(config.data_dir / "imports.json", secret=config.setup_secret)
     tidy_ledger = TidyLedger(config.data_dir / "tidy.json", secret=config.setup_secret)
+    from plex_queue.request_log import RequestOutcomeLog
+
+    outcomes_log = RequestOutcomeLog(config.data_dir / "request_outcomes.jsonl")
     plex = PlexScan(config.plex_db, read_plex_token)
     service = Service(
         library,
@@ -102,6 +105,7 @@ def main(argv: list[str] | None = None) -> None:
         on_guest_add=lambda text: send_telegram(
             config.token, access.owner_id or config.owner_id, text,
         ),
+        outcomes_log=outcomes_log,
     )
     subs_worker = None
     if config.opensubtitles is not None:

@@ -12,7 +12,7 @@ from plex_queue.ledger import Ledger
 from plex_queue.library import Library
 from plex_queue.models import Hit
 from plex_queue.place import Label
-from plex_queue.service import Clarify, Service, request_outcome
+from plex_queue.service import Clarify, FollowUp, Service, request_outcome
 
 
 def _events(caplog) -> list[dict]:
@@ -54,6 +54,9 @@ def test_request_outcome_buckets():
     assert request_outcome("Nothing matched that title.", added=False) == "nothing"
     assert request_outcome("Hourly limit reached", added=False) == "limited"
     assert request_outcome(Clarify("x", "movie or a TV show"), added=False) == "clarify"
+    assert request_outcome(FollowUp("x", "Tell me a season", "season"), added=False) == (
+        "need_input"
+    )
     assert request_outcome("Something odd happened", added=False) == "other"
 
 

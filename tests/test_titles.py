@@ -2,6 +2,7 @@ from plex_queue.models import Hit
 from plex_queue.place import cleaned_title, is_sample_or_trailer
 from plex_queue.search import matching_hits
 from plex_queue.titles import (
+    combine_follow_up,
     franchise_match,
     is_junk_release,
     parse_request,
@@ -541,3 +542,45 @@ def test_is_adult_release_flags_explicit_torrent_names():
         "www.UIndex.org - The Boy 2016 UHD BluRay 1080p DD Atmos 5.1 "
         "DoVi HDR10 x265-SM737"
     ) == "The Boy"
+
+
+def test_guest_bracket_kind_and_season_cues():
+    for phrase in (
+        "Flipped, [tv show season 01]",
+        "Flipped [tv show season 1]",
+        "Flipped tv show season 01",
+    ):
+        req = parse_request(phrase)
+        assert req.kind == "show", phrase
+        assert req.season == 1, phrase
+        assert req.tokens == ("flipped",), phrase
+        assert req.collection is False, phrase
+        assert cleaned_title(phrase) == "Flipped", phrase
+
+    show = parse_request("Flipped [tv show]")
+    assert show.kind == "show"
+    assert show.season is None
+    assert show.collection is True
+    assert show.tokens == ("flipped",)
+    assert cleaned_title("Flipped [tv show]") == "Flipped"
+
+    # Release-group brackets stay out of the cleaned title.
+    assert cleaned_title("Flipped S01 [eztv.re]") == "Flipped"
+    # Bare [tv season N] is not a supported cue (would leave a "tv" token).
+    odd = parse_request("Flipped [tv season 01]")
+    assert "tv" not in odd.tokens
+
+
+def test_combine_follow_up_season_and_title():
+    assert combine_follow_up("The Office", "season", "1") == "The Office S01"
+    assert combine_follow_up("The Office", "season", "S02") == "The Office S02"
+    assert combine_follow_up("The Office", "season", "season 3") == "The Office season 3"
+    assert combine_follow_up("The Office", "season", "S01E03") == "The Office S01E03"
+    assert combine_follow_up("The Office", "season", "tv show") == "The Office tv show"
+    assert combine_follow_up("The Office", "season", "all") == "The Office tv show"
+    assert (
+        combine_follow_up("The Office", "season", "Ted Lasso S01")
+        == "Ted Lasso S01"
+    )
+    assert combine_follow_up("In", "title", "ception") == "In ception"
+    assert "tt0133093" in combine_follow_up("In", "title", "https://www.imdb.com/title/tt0133093/")

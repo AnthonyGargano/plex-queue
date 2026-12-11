@@ -43,6 +43,7 @@ from plex_queue.titles import (
     video_height,
 )
 from plex_queue.events import duration_ms, emit, timed
+from plex_queue.request_log import RequestOutcomeLog
 from plex_queue.tidy import (
     apply_action,
     audit,
@@ -70,6 +71,15 @@ class Clarify:
 
 
 @dataclass(frozen=True)
+class FollowUp:
+    """Ask for a short follow-up; the next Telegram message continues ``query``."""
+
+    query: str
+    text: str
+    mode: str  # "season" | "title"
+
+
+@dataclass(frozen=True)
 class RequestBudget:
     """Hourly allowance that is spent only when a request adds a torrent.
 
@@ -94,6 +104,9 @@ class _RequestContext:
     added: bool = False  # a torrent was really added
     title: str = ""
     kind: str = ""
+    season: int | None = None
+    episode: int | None = None
+    tokens: tuple[str, ...] = ()
     queued: int = 0  # torrents this request actually added
 
 
@@ -115,6 +128,7 @@ class Service:
         plex_db: Path | None = None,
         guest_max_active: int = 0,
         on_guest_add: Callable[[str], None] | None = None,
+        outcomes_log: RequestOutcomeLog | None = None,
     ):
         self.library = library
         self.search = search
@@ -133,6 +147,7 @@ class Service:
         # Owner ping when someone else actually adds a torrent. Failures here
         # must not fail the request.
         self.on_guest_add = on_guest_add
+        self.outcomes_log = outcomes_log
         # Hashes added for a guest when the ledger write failed. They still
         # count toward that guest's active cap until the torrent finishes.
         self._orphan_adds: dict[int, set[str]] = {}
@@ -273,7 +288,7 @@ class Service:
         kind_lookup=None, user_id: int | None = None,
         budget: RequestBudget | None = None,
         requester_name: str | None = None,
-    ) -> str | Clarify:
+    ) -> str | Clarify | FollowUp:
         """Look up a title and queue it when needed.
 
         ``user_id`` records who added any torrent (for per-guest active caps).
@@ -313,7 +328,7 @@ class Service:
     def _request_body(
         self, query: str, kind: str | None, resolver, collection_resolver,
         brief: bool, as_guest: bool, kind_lookup,
-    ) -> str | Clarify:
+    ) -> str | Clarify | FollowUp:
         display = cleaned_title(query)
         parsed = parse_request(query)
         if parsed.imdb_id:
@@ -386,7 +401,19 @@ class Service:
         if parsed.kind not in {"movie", "show"}:
             return _clarify(query)
         if len("".join(parsed.tokens)) < 3:
-            return "Tell me a bit more of the title."
+            shown = display or " ".join(parsed.tokens) or query
+            if brief:
+                return FollowUp(
+                    shown.strip() or query.strip(),
+                    "Tell me a bit more of the title.",
+                    "title",
+                )
+            return FollowUp(
+                shown.strip() or query.strip(),
+                "Tell me a bit more of the title — reply with the rest "
+                '(for example "ception" after "In", or send "Inception movie").',
+                "title",
+            )
 
         with self._lock:
             self._ensure_library()
@@ -476,7 +503,7 @@ class Service:
                 return "Nothing found to queue"
             if copies:
                 return f"I found {copies[0].label}, but nothing new to queue."
-            return "Nothing matched that title."
+            return _nothing_matched(parsed, display)
         assert isinstance(decision, Enqueue)
         notice: str | None = None
         try:
@@ -603,7 +630,7 @@ class Service:
                 return "Nothing found to queue"
             if copies:
                 return f"I found {copies[0].label}, but nothing new to queue."
-            return "Nothing matched that title."
+            return _nothing_matched(parsed, display)
 
         queued: list[tuple[int, object]] = []
         pending: list[tuple[int, object]] = []
@@ -743,15 +770,16 @@ class Service:
             result = self.request(
                 query, kind="movie", resolver=resolver, brief=True, as_guest=as_guest,
             )
-            if "Already on Plex" in result:
+            text = _reply_text(result)
+            if "Already on Plex" in text:
                 owned += 1
-            elif "Already in Deluge" in result:
+            elif "Already in Deluge" in text:
                 pending += 1
-            elif result.startswith("Queued"):
+            elif text.startswith("Queued"):
                 queued += 1
             else:
                 blocked += 1
-            lines.append(f"{label}: {result}")
+            lines.append(f"{label}: {text}")
         head = _collection_head(len(members), owned, queued, blocked, pending)
         intro = f'Found {len(members)} movie(s) for "{name}":'
         return intro + "\n" + "\n".join(lines) + "\n\n" + head
@@ -783,29 +811,30 @@ class Service:
             result = self.request(
                 f"{shown} S{season:02d}", kind="show", brief=True, as_guest=as_guest,
             )
+            text = _reply_text(result)
             label = f"S{season:02d}"
-            if _season_absent(result):
+            if _season_absent(text):
                 misses += 1
                 if season <= last_hit:
                     blocked += 1
-                    lines.append(f"{label}: {result}")
+                    lines.append(f"{label}: {text}")
                 if misses >= 2 and season > last_hit:
                     stopped_after = last_hit
                     break
                 continue
             misses = 0
             last_hit = max(last_hit, season)
-            if "Already on Plex" in result:
+            if "Already on Plex" in text:
                 owned += 1
-            elif "Already in Deluge" in result:
+            elif "Already in Deluge" in text:
                 pending += 1
-            elif result.startswith("Queued"):
+            elif text.startswith("Queued"):
                 queued += 1
             else:
                 blocked += 1
-            lines.append(f"{label}: {result}")
+            lines.append(f"{label}: {text}")
             # Stop probing further seasons once a cap is hit.
-            lowered = result.lower()
+            lowered = text.lower()
             if "hourly limit reached" in lowered:
                 stop_note = "\nStopped at the hourly request limit."
                 break
@@ -1847,22 +1876,51 @@ class Service:
         shown = _one_line(redact_paths(display or " ".join(parsed.tokens)), limit=120)
         ctx.title = shown
         ctx.kind = str(parsed.kind or "")
+        ctx.season = parsed.season
+        ctx.episode = parsed.episode
+        ctx.tokens = tuple(parsed.tokens or ())
 
     def _emit_request_summary(self, query, result, ctx, started: float, *, failed: bool) -> None:
         title = ctx.title or _one_line(redact_paths(cleaned_title(query) or query), limit=120)
         # Outcome "queued" follows a real add_magnet (_spent → ctx.added), not
         # orphan ledger repairs that may leave ctx.queued at 0.
         outcome = "error" if failed else request_outcome(result, added=ctx.added)
+        raw_query = _one_line(redact_paths(str(query or "")), limit=200)
         emit(
             "request",
             status=outcome,
             outcome=outcome,
             title=title or None,
+            query=raw_query or None,
             kind=ctx.kind or None,
+            season=ctx.season,
+            episode=ctx.episode,
             user_id=ctx.user_id,
             requester=ctx.name or None,
             queued=ctx.queued,
             duration_ms=duration_ms(started),
+        )
+        if self.outcomes_log is not None:
+            try:
+                self.outcomes_log.record(
+                    outcome=outcome,
+                    query=raw_query or title or "",
+                    title=title or None,
+                    kind=ctx.kind or None,
+                    season=ctx.season,
+                    episode=ctx.episode,
+                    tokens=ctx.tokens,
+                    user_id=ctx.user_id,
+                    queued=ctx.queued,
+                )
+            except Exception:
+                log.warning("request outcome log failed", exc_info=True)
+
+    def recent_requests(self, *, failures_only: bool = False, limit: int = 30) -> str:
+        if self.outcomes_log is None:
+            return "Request history is not set up."
+        return self.outcomes_log.format_recent(
+            limit=limit, failures_only=failures_only,
         )
 
     def _emit_queued(
@@ -1891,6 +1949,8 @@ def request_outcome(result: object, *, added: bool) -> str:
         return "queued"
     if isinstance(result, Clarify):
         return "clarify"
+    if isinstance(result, FollowUp):
+        return "need_input"
     text = " ".join(str(result or "").split()).casefold()
     if "hourly limit" in text or "download limit" in text or "limit reached" in text:
         return "limited"
@@ -1951,8 +2011,24 @@ def _clarify(query: str) -> Clarify:
     return Clarify(
         query.strip(),
         f'I couldn\'t tell whether "{shown}" is a movie or a TV show.\n'
-        "An IMDB link is the surest way. Paste one, such as "
-        "https://www.imdb.com/title/tt0133093/",
+        'Or send "Title movie", "Title tv show", "Title S01", or an IMDB link.',
+    )
+
+
+def _nothing_matched(parsed: Request, display: str) -> str:
+    shown = " ".join(str(display or " ".join(parsed.tokens)).split()) or "that title"
+    if parsed.kind == "show" and parsed.season is not None:
+        label = f'"{shown}" S{int(parsed.season):02d}'
+        if parsed.episode is not None:
+            label = f"{label}E{int(parsed.episode):02d}"
+        return (
+            f"Nothing matched for {label}. "
+            f'Try an IMDB link, or "{shown} S{int(parsed.season):02d}" '
+            f'/ "{shown} tv show S{int(parsed.season):02d}".'
+        )
+    return (
+        f'Nothing matched for "{shown}". '
+        "Try an IMDB link, or add movie/tv show to the title."
     )
 
 
@@ -1963,6 +2039,12 @@ def _from_identity(raw: str, identity: Identity) -> Request:
         raw.strip(), parsed.tokens, identity.year or parsed.year,
         parsed.season, parsed.episode, identity.kind, identity.imdb_id,
     )
+
+
+def _reply_text(result: object) -> str:
+    if isinstance(result, (Clarify, FollowUp)):
+        return str(result.text or "")
+    return str(result or "")
 
 
 def _season_absent(result: str) -> bool:
@@ -2052,25 +2134,34 @@ def _split_season_hits(hits: list, season: int | None) -> tuple[list, list]:
     return packs, episodes
 
 
-def _need_show_season(title: str, copies: list, brief: bool = False) -> str:
+def _need_show_season(title: str, copies: list, brief: bool = False) -> FollowUp:
     shown = " ".join(str(title).split()) or "that show"
     if brief:
-        return f'Tell me a season of "{shown}", such as "{shown} S01"'
+        return FollowUp(
+            shown,
+            f'Tell me a season of "{shown}" — reply with S01, season 1, or 1.',
+            "season",
+        )
     if not copies:
-        return (
-            f'Tell me which season of "{shown}" — for example "{shown} S01" '
-            f'or "{shown} S01E01".'
+        return FollowUp(
+            shown,
+            f'Tell me which season of "{shown}". '
+            "Reply with S01, season 1, or 1 — or S01E01 for one episode.",
+            "season",
         )
     seasons: dict[int, list] = {}
     for copy in copies:
         if copy.season:
             seasons.setdefault(copy.season, []).append(copy)
     lines = _season_lines(seasons)
-    return (
+    sample = min(seasons)
+    return FollowUp(
+        shown,
         f'Found "{shown}" on Plex with {len(seasons)} season(s):\n'
         + "\n".join(lines)
-        + f'\nA show request needs a season or episode — try "{shown} S{min(seasons):02d}" '
-        f'or "{shown} S{min(seasons):02d}E01".'
+        + f'\nReply with S{sample:02d}, {sample}, or S{sample:02d}E01 '
+        "(or tv show for every season).",
+        "season",
     )
 
 

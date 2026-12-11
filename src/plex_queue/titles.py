@@ -145,6 +145,7 @@ TRAILING_SHOW = re.compile(
     re.IGNORECASE,
 )
 # After stripping "all seasons", "tv show" may sit before S01 rather than at EOS.
+# Do not match bare "show" — titles like "Example Show S01" must keep Show.
 KIND_BEFORE_SEASON = re.compile(
     r"[\s:,\-]*(?:tv\s+shows?|tv\s+series|series|movie|film)\b"
     r"(?=\s+(?:s\d{1,2}\b|season\b|e\d{1,2}\b|\d{1,2}x\d{1,2}\b))",
@@ -153,6 +154,21 @@ KIND_BEFORE_SEASON = re.compile(
 KIND_ONLY = re.compile(
     r"^(?:movie|film|tv\s+show|tv\s+series|tv|series|show)$",
     re.IGNORECASE,
+)
+# Bracket/brace contents that are user kind/season cues (not release groups).
+# Require "tv show" (not bare tv/show) so leftovers are not left in tokens.
+_USER_CUE_INNER = re.compile(
+    r"(?i)^\s*(?:"
+    r"(?:movie|film|tv\s+shows?|tv\s+series|series)"
+    r"(?:\s+(?:s\d{1,2}(?:e\d{1,2})?|season\s+\d{1,2}"
+    r"(?:\s+episode\s+\d{1,2})?))?"
+    r"|"
+    r"(?:s\d{1,2}(?:e\d{1,2})?|season\s+\d{1,2}(?:\s+episode\s+\d{1,2})?)"
+    r")\s*$"
+)
+# Leftover multi-word kind cues after season/kind extraction (not bare "show").
+_RESIDUAL_KIND_CUE = re.compile(
+    r"(?i)(?:^|\s)(?:tv\s+shows?|tv\s+series|tv\s+show|movies?|films?)(?=\s|$)",
 )
 
 
@@ -245,6 +261,64 @@ def kind_word(text: str) -> str | None:
     return _kind_label(match.group(0))
 
 
+def unwrap_user_cue_brackets(text: str) -> str:
+    """Turn ``[tv show season 01]``-style cues into plain text; leave other brackets."""
+
+    def _repl(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        if _USER_CUE_INNER.match(inner):
+            return f" {inner.strip()} "
+        return match.group(0)
+
+    return re.sub(r"[\[{]([^\[\]{}]*)[\]}]", _repl, text)
+
+
+def combine_follow_up(base: str, mode: str, reply: str) -> str:
+    """Merge a short follow-up reply with the title we asked about.
+
+    ``mode`` is ``season`` (which season?) or ``title`` (tell me more).
+    """
+    base = " ".join(str(base or "").split())
+    reply = " ".join(str(reply or "").split())
+    if not reply:
+        return base
+    if not base:
+        return reply
+    if IMDB_ID.search(reply) or IMDB_URL.search(reply):
+        return reply
+    if mode == "season":
+        parsed = parse_request(reply)
+        # A full new title that already names a season stands alone.
+        if parsed.season is not None and len("".join(parsed.tokens)) >= 3:
+            return reply
+        if (
+            SEASON_EP.search(reply)
+            or X_EP.search(reply)
+            or SEASON_WORD.search(reply)
+            or SEASON_ONLY.search(reply)
+            or EP_WORD.search(reply)
+        ):
+            return f"{base} {reply}"
+        if re.fullmatch(r"\d{1,2}", reply):
+            number = int(reply)
+            if 1 <= number <= MAX_SHOW_SEASONS:
+                return f"{base} S{number:02d}"
+        lowered = reply.casefold()
+        if lowered in {
+            "all", "all seasons", "every season", "every seasons",
+            "all episodes", "every episode",
+        }:
+            return f"{base} tv show"
+        chosen = kind_word(reply)
+        if chosen == "show":
+            return f"{base} tv show"
+        if chosen == "movie":
+            return f"{base} movie"
+        return f"{base} {reply}"
+    # mode == "title": treat the reply as more of the same title.
+    return f"{base} {reply}"
+
+
 def parse_request(text: str) -> Request:
     raw = text.strip()
     imdb_id = None
@@ -255,6 +329,8 @@ def parse_request(text: str) -> Request:
         work = IMDB_ID.sub(" ", work)
     else:
         work = raw
+    # Guest phrasing often wraps kind/season in brackets: "Title, [tv show season 01]".
+    work = unwrap_user_cue_brackets(work)
     # Strip trailing pack cues before set/kind handling:
     # "Title all tv shows", "Title tv show all", "… all episodes".
     had_trailing_all_seasons = False
@@ -381,6 +457,13 @@ def parse_request(text: str) -> Request:
         elif kind == "show" and season is None and episode is None and not collection:
             # "Title tv show" / "tv show Title" with no Sxx → fill every season.
             collection = True
+    # Remaining brackets (release groups / unsupported cues) → spaces.
+    work = re.sub(r"[\[\]{}]", " ", work)
+    # Drop residual kind cue phrases so they never become search tokens.
+    work = _RESIDUAL_KIND_CUE.sub(" ", work)
+    # Unsupported cues like "[tv season 01]" leave a bare "tv" after season extract.
+    if season is not None:
+        work = re.sub(r"(?i)(?:^|\s)tv(?=\s|$)", " ", work)
     franchise = " ".join(work.split()) if collection else None
     tokens = tuple(tokenize(work))
     # Bare year titles ("2012", "movie 2012") — year was stripped from work.

@@ -37,6 +37,7 @@ from plex_queue.titles import (
     _set_subject,
     is_year,
     parse_request,
+    unwrap_user_cue_brackets,
 )
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts"}
@@ -105,6 +106,8 @@ def cleaned_title(text: str) -> str:
         work = work[: -len(suffix)]
     work = IMDB_URL.sub(" ", work)
     work = IMDB_ID.sub(" ", work)
+    # Unwrap guest kind/season brackets before deleting release-group brackets.
+    work = unwrap_user_cue_brackets(work)
     leading_pack = ALL_SEASONS.match(work)
     if leading_pack:
         work = leading_pack.group(1).strip()
