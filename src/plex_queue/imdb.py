@@ -145,11 +145,83 @@ def collection_from_rows(name: str, rows: list[dict]) -> list[Identity]:
     return found
 
 
-def infer_kind(text: str, timeout: int = 20, rows: list[dict] | None = None) -> str | None:
-    """Movie or show when IMDB has one clear title match.
+def suggest_identities(
+    text: str,
+    timeout: int = 20,
+    rows: list[dict] | None = None,
+    *,
+    limit: int = 5,
+) -> list[Identity]:
+    """Up to ``limit`` IMDB movie/show matches for a bare title query.
 
-    Returns None when the title is both a movie and a show, nothing matches,
-    or the suggestion service cannot be reached. Callers then ask the user.
+    Ranked exact token match first, then newer year, then title. Empty when the
+    query is too short, nothing matches, or suggestions cannot be reached.
+    """
+    from plex_queue.titles import is_year, parse_request, phrase_match, tokenize
+
+    parsed = parse_request(text)
+    tokens = [token for token in parsed.tokens if not is_year(token)]
+    if len("".join(tokens)) < 3:
+        return []
+    if rows is None:
+        try:
+            rows = suggest_rows(" ".join(tokens), timeout=timeout)
+        except (OSError, urllib.error.URLError, TimeoutError):
+            return []
+    scored: list[tuple[tuple, Identity]] = []
+    seen: set[str] = set()
+    for row in rows:
+        title = str(row.get("l") or "").strip()
+        kind = _kind(row)
+        imdb_id = str(row.get("id") or "").lower()
+        if not title or not kind:
+            continue
+        if not imdb_id.startswith("tt"):
+            # Suggestion rows sometimes omit id; synthesize a stable key later.
+            imdb_id = ""
+        title_tokens = tokenize(title)
+        if not phrase_match(tokens, title_tokens):
+            continue
+        year = _year(row.get("y"))
+        if parsed.year and year and year != parsed.year:
+            continue
+        if not imdb_id:
+            # Keep unscoped rows usable for kind inference only when an id exists
+            # in real IMDB payloads; skip id-less rows for identity picks.
+            continue
+        if imdb_id in seen:
+            continue
+        seen.add(imdb_id)
+        title_words = [token for token in title_tokens if not is_year(token)]
+        exact = title_words == tokens
+        identity = Identity(imdb_id, title, year, kind)
+        # exact first (False < True when negated), newer year, title.
+        scored.append(
+            ((0 if exact else 1, -(year or 0), title.casefold(), imdb_id), identity)
+        )
+    scored.sort(key=lambda item: item[0])
+    cap = max(1, min(5, int(limit)))
+    return [identity for _key, identity in scored[:cap]]
+
+
+def format_title_picks(options: list[Identity] | tuple[Identity, ...]) -> str:
+    """Numbered list asking the user to reply with 1–N."""
+    items = list(options)[:5]
+    if not items:
+        return ""
+    lines = [f"Which did you mean? Reply with 1-{len(items)}:"]
+    for index, item in enumerate(items, start=1):
+        year = f" ({item.year})" if item.year else ""
+        label = "TV show" if item.kind == "show" else "movie"
+        lines.append(f"{index}. {item.title}{year} — {label}")
+    return "\n".join(lines)
+
+
+def infer_kind(text: str, timeout: int = 20, rows: list[dict] | None = None) -> str | None:
+    """Movie or show when IMDB has one clear kind among title matches.
+
+    Returns None when movie and show both match, nothing matches, or the
+    suggestion service cannot be reached. Callers then ask the user.
     """
     from plex_queue.titles import is_year, parse_request, phrase_match, tokenize
 
@@ -164,6 +236,7 @@ def infer_kind(text: str, timeout: int = 20, rows: list[dict] | None = None) -> 
             rows = suggest_rows(" ".join(tokens), timeout=timeout)
         except (OSError, urllib.error.URLError, TimeoutError):
             return None
+    # Prefer kinds from exact title matches when any exist (same as before).
     matches: list[tuple[bool, str]] = []
     for row in rows:
         title = str(row.get("l") or "").strip()

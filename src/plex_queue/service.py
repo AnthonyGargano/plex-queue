@@ -80,6 +80,15 @@ class FollowUp:
 
 
 @dataclass(frozen=True)
+class TitlePick:
+    """Ask the user to pick one of several IMDB title matches (reply 1–N)."""
+
+    query: str
+    text: str
+    options: tuple[Identity, ...]  # 2..5
+
+
+@dataclass(frozen=True)
 class RequestBudget:
     """Hourly allowance that is spent only when a request adds a torrent.
 
@@ -421,7 +430,15 @@ class Service:
         copies = fill_heights(copies)
 
         if parsed.kind == "show" and parsed.season is None and parsed.episode is None:
-            return _need_show_season(display or " ".join(parsed.tokens), copies, brief)
+            continue_as = None
+            if parsed.imdb_id:
+                continue_as = f"https://www.imdb.com/title/{parsed.imdb_id}/"
+            return _need_show_season(
+                display or " ".join(parsed.tokens),
+                copies,
+                brief,
+                continue_as=continue_as,
+            )
         season_coverage = (
             parsed.kind == "show"
             and parsed.season is not None
@@ -808,8 +825,15 @@ class Service:
         stopped_after = None
         stop_note = ""
         for season in range(1, MAX_SHOW_SEASONS + 1):
+            if parsed.imdb_id:
+                season_query = (
+                    f"https://www.imdb.com/title/{parsed.imdb_id}/ "
+                    f"S{season:02d}"
+                )
+            else:
+                season_query = f"{shown} S{season:02d}"
             result = self.request(
-                f"{shown} S{season:02d}", kind="show", brief=True, as_guest=as_guest,
+                season_query, kind="show", brief=True, as_guest=as_guest,
             )
             text = _reply_text(result)
             label = f"S{season:02d}"
@@ -1949,6 +1973,8 @@ def request_outcome(result: object, *, added: bool) -> str:
         return "queued"
     if isinstance(result, Clarify):
         return "clarify"
+    if isinstance(result, TitlePick):
+        return "clarify"
     if isinstance(result, FollowUp):
         return "need_input"
     text = " ".join(str(result or "").split()).casefold()
@@ -2035,14 +2061,27 @@ def _nothing_matched(parsed: Request, display: str) -> str:
 def _from_identity(raw: str, identity: Identity) -> Request:
     titled = identity.title if identity.year is None else f"{identity.title} {identity.year}"
     parsed = parse_request(titled)
+    # Keep season/episode/collection cues from the raw text (IMDB URL + "S01"
+    # or "tv show" after a follow-up).
+    extras = parse_request(raw)
+    collection = bool(
+        identity.kind == "show"
+        and extras.collection
+        and extras.season is None
+        and extras.episode is None
+    )
+    franchise = None
+    if collection:
+        franchise = extras.franchise or identity.title
     return Request(
         raw.strip(), parsed.tokens, identity.year or parsed.year,
-        parsed.season, parsed.episode, identity.kind, identity.imdb_id,
+        extras.season, extras.episode, identity.kind, identity.imdb_id,
+        collection, franchise, extras.collection_limit if collection else None,
     )
 
 
 def _reply_text(result: object) -> str:
-    if isinstance(result, (Clarify, FollowUp)):
+    if isinstance(result, (Clarify, FollowUp, TitlePick)):
         return str(result.text or "")
     return str(result or "")
 
@@ -2134,17 +2173,25 @@ def _split_season_hits(hits: list, season: int | None) -> tuple[list, list]:
     return packs, episodes
 
 
-def _need_show_season(title: str, copies: list, brief: bool = False) -> FollowUp:
+def _need_show_season(
+    title: str,
+    copies: list,
+    brief: bool = False,
+    *,
+    continue_as: str | None = None,
+) -> FollowUp:
     shown = " ".join(str(title).split()) or "that show"
+    # Prefer an IMDB URL so a later season reply keeps the chosen identity.
+    base = " ".join(str(continue_as or shown).split()) or shown
     if brief:
         return FollowUp(
-            shown,
+            base,
             f'Tell me a season of "{shown}" — reply with S01, season 1, or 1.',
             "season",
         )
     if not copies:
         return FollowUp(
-            shown,
+            base,
             f'Tell me which season of "{shown}". '
             "Reply with S01, season 1, or 1 — or S01E01 for one episode.",
             "season",
@@ -2156,7 +2203,7 @@ def _need_show_season(title: str, copies: list, brief: bool = False) -> FollowUp
     lines = _season_lines(seasons)
     sample = min(seasons)
     return FollowUp(
-        shown,
+        base,
         f'Found "{shown}" on Plex with {len(seasons)} season(s):\n'
         + "\n".join(lines)
         + f'\nReply with S{sample:02d}, {sample}, or S{sample:02d}E01 '

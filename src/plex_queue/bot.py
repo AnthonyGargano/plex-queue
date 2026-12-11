@@ -24,8 +24,8 @@ from plex_queue.config import Config
 from plex_queue.deluge_remote import DelugeError
 from plex_queue.errors import public_error, redact_paths
 from plex_queue.events import emit
-from plex_queue.imdb import infer_kind
-from plex_queue.service import Clarify, FollowUp, RequestBudget, Service
+from plex_queue.imdb import format_title_picks, suggest_identities
+from plex_queue.service import Clarify, FollowUp, RequestBudget, Service, TitlePick
 from plex_queue.titles import (
     all_of_me_title,
     combine_follow_up,
@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 HELP = """\
 How to ask
-• Title alone: Inception — I ask Movie or TV show when it could be either
+• Title alone: Inception — if several matches, reply 1-5 to pick one
 • Movie: Inception movie
 • Whole show (fill missing seasons): The Office tv show
 • One season: The Office S01   or   The Office season 1
@@ -170,6 +170,7 @@ def build_application(
     claim_global_limiter = Limiter()
     pending: dict[int, str] = {}  # movie/TV clarify: base title
     pending_follow: dict[int, FollowUp] = {}  # season / more-title follow-up
+    pending_picks: dict[int, TitlePick] = {}  # IMDB 1-5 title disambiguation
     app = Application.builder().token(config.token).build()
 
     def user_id(update: Update) -> int | None:
@@ -284,6 +285,7 @@ def build_application(
         target = int(context.args[0])
         pending.pop(target, None)
         pending_follow.pop(target, None)
+        pending_picks.pop(target, None)
         await reply(update, access.deny(target))
 
     async def users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -464,15 +466,36 @@ def build_application(
     async def plain(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.message.text if update.message and update.message.text else ""
         uid = user_id(update) or 0
+        pick = pending_picks.get(uid)
+        if pick is not None:
+            choice = _pick_index(query, len(pick.options))
+            if choice is not None:
+                pending_picks.pop(uid, None)
+                pending.pop(uid, None)
+                pending_follow.pop(uid, None)
+                chosen = pick.options[choice]
+                await _request(
+                    update,
+                    f"https://www.imdb.com/title/{chosen.imdb_id}/",
+                )
+                return
+            # Digits outside 1..N: re-show the list instead of treating as a title.
+            if re.fullmatch(r"[1-9]\d*", str(query).strip()):
+                await reply(update, pick.text)
+                return
+            # Non-numeric reply abandons the pick list and starts fresh.
+            pending_picks.pop(uid, None)
         chosen = kind_word(query)
         if chosen and uid in pending:
             base = pending.pop(uid)
             pending_follow.pop(uid, None)
+            pending_picks.pop(uid, None)
             await _request(update, base, chosen)
             return
         follow = pending_follow.pop(uid, None)
         if follow is not None:
             pending.pop(uid, None)
+            pending_picks.pop(uid, None)
             combined = combine_follow_up(follow.query, follow.mode, query)
             await _request(update, combined)
             return
@@ -594,6 +617,8 @@ def build_application(
         if not stored:
             await reply(update, "Send the title again.")
             return
+        pending_picks.pop(uid, None)
+        pending_follow.pop(uid, None)
         await _request(update, stored, kind)
 
     async def _request(update: Update, query: str, kind: str | None = None) -> None:
@@ -611,12 +636,28 @@ def build_application(
             if not lookup_limiter.allow(uid, lookup_limit):
                 await reply(update, LOOKUP_BUSY)
                 return
-            inferred = await _work(lambda: infer_kind(query))
-            if inferred in {"movie", "show"}:
-                kind = inferred
+            matches = await _work(lambda: suggest_identities(query, limit=5))
+            if isinstance(matches, str):
+                # _work returns an error string when search/IMDB fails hard.
+                await reply(update, matches)
+                return
+            matches = list(matches or [])
+            if len(matches) == 1:
+                query = f"https://www.imdb.com/title/{matches[0].imdb_id}/"
+                kind = None
+            elif len(matches) >= 2:
+                text = format_title_picks(matches)
+                pick = TitlePick(query.strip(), text, tuple(matches))
+                pending_picks[uid] = pick
+                pending.pop(uid, None)
+                pending_follow.pop(uid, None)
+                _log_bot_clarify(service, query, uid, _person_name(update))
+                await reply(update, text)
+                return
             else:
                 pending[uid] = query.strip()
                 pending_follow.pop(uid, None)
+                pending_picks.pop(uid, None)
                 _log_bot_clarify(service, query, uid, _person_name(update))
                 await reply(update, _clarify_text(query), CHOOSE)
                 return
@@ -658,15 +699,24 @@ def build_application(
         if isinstance(result, Clarify):
             pending[uid] = result.query
             pending_follow.pop(uid, None)
+            pending_picks.pop(uid, None)
             await reply(update, result.text, CHOOSE)
+            return
+        if isinstance(result, TitlePick):
+            pending_picks[uid] = result
+            pending.pop(uid, None)
+            pending_follow.pop(uid, None)
+            await reply(update, result.text)
             return
         if isinstance(result, FollowUp):
             pending_follow[uid] = result
             pending.pop(uid, None)
+            pending_picks.pop(uid, None)
             await reply(update, result.text)
             return
         pending.pop(uid, None)
         pending_follow.pop(uid, None)
+        pending_picks.pop(uid, None)
         await reply(update, result)
 
     def _guest_up() -> bool:
@@ -766,6 +816,17 @@ def _needs_choice(query: str, kind: str | None) -> bool:
         return False
     parsed = parse_request(query)
     return parsed.imdb_id is None and parsed.kind not in {"movie", "show"}
+
+
+def _pick_index(text: str, count: int) -> int | None:
+    """0-based index when ``text`` is a bare 1..count reply."""
+    raw = str(text or "").strip()
+    if not re.fullmatch(r"[1-5]", raw):
+        return None
+    index = int(raw) - 1
+    if index < 0 or index >= max(0, int(count)):
+        return None
+    return index
 
 
 def _clarify_text(query: str) -> str:
