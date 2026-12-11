@@ -199,9 +199,9 @@ _RELEASE_FOLDER_JUNK = re.compile(
     r"(?i)(?:"
     r"[\[({][^\[\](){}]{0,40}\b(?:1080p|720p|2160p|480p|4k|webrip|web-?dl|bluray|"
     r"bdrip|dvdrip|hdtv|yts\.?mx|yts\.?am|yify|rarbg|x264|x265|hevc|10bit|"
-    r"aac|dts|truehd|atmos|remux|proper|repack|amzn|nf|hulu)\b"
+    r"aac|dts|truehd|atmos|remux|proper|repack|reenc|amzn|nf|hulu)\b"
     r"|"
-    r"\b(?:1080p|720p|2160p|webrip|web-?dl|bluray|yts|yify|rarbg)\b"
+    r"\b(?:1080p|720p|2160p|webrip|web-?dl|bluray|yts|yify|rarbg|reenc)\b"
     r")"
 )
 # Prefer keeping "This Is 40 (2012)" / "Rush Hour 3 (2007)" when stripping junk.
@@ -218,6 +218,7 @@ _COLLECTION_PACK = re.compile(
 _LAYOUT_EXTRA_TAGS = frozenset({
     "remastered", "restored", "criterion", "hybrid", "readnfo", "nfo",
     "tgx", "publichd", "galaxyrg", "judas", "tigole", "mpc", "bokutox",
+    "reenc", "deejayahmed",
 })
 
 
@@ -610,8 +611,8 @@ def expected_path(copy: Copy, root: Path) -> Path | None:
     path = Path(copy.path)
     name = safe_filename(path.name)
     if copy.kind == "episode" or (copy.season is not None and copy.show):
-        show = safe_name(cleaned_title(copy.show or copy.title) or (copy.show or copy.title or "show"))
-        if copy.season is None:
+        show = _episode_show_name(copy, path)
+        if copy.season is None or not show:
             return None
         folder = root / show / f"Season {int(copy.season):02d}"
         if copy.episode:
@@ -619,6 +620,27 @@ def expected_path(copy: Copy, root: Path) -> Path | None:
         return folder / name
     label = Label("movie", cleaned_title(copy.title) or copy.title or path.stem, copy.year)
     return root / movie_folder(label) / name
+
+
+def _episode_show_name(copy: Copy, path: Path) -> str | None:
+    """Prefer filename text before SxxExx so episode titles never become show folders.
+
+    Returns None when no trustworthy show label is available (skip the move).
+    """
+    from plex_queue.titles import is_release_only_label, title_before_season
+
+    stem_show = title_before_season(path.stem)
+    if stem_show and not is_release_only_label(stem_show):
+        cleaned = cleaned_title(stem_show) or ""
+        if cleaned and not is_release_only_label(cleaned):
+            return safe_name(cleaned)
+    raw = copy.show or copy.title or ""
+    if not raw or raw.casefold() == "unknown show" or is_release_only_label(raw):
+        return None
+    cleaned = cleaned_title(raw) or raw
+    if not cleaned or cleaned.casefold() == "unknown show" or is_release_only_label(cleaned):
+        return None
+    return safe_name(cleaned)
 
 
 def audit(

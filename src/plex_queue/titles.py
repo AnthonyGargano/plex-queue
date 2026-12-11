@@ -492,6 +492,99 @@ def film_show_title(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def title_before_season(text: str) -> str | None:
+    """Text before the first SxxExx / Season N marker (show name, not episode title).
+
+    ``I Spy - S03E05 - Philotimo`` → ``I Spy``. Returns None when no marker.
+    """
+    work = str(text or "").strip()
+    if not work:
+        return None
+    probe = work.replace(".", " ").replace("_", " ")
+    cut: int | None = None
+    for pattern in (SEASON_EP, X_EP, SEASON_WORD):
+        match = pattern.search(probe)
+        if match:
+            cut = match.start()
+            break
+    if cut is None:
+        match = SEASON_ONLY.search(probe)
+        if match:
+            cut = match.start()
+    if cut is None:
+        return None
+    head = probe[:cut].strip(" -._\t")
+    head = " ".join(head.split())
+    return head or None
+
+
+def title_after_season(text: str) -> str | None:
+    """Episode-title tail after the first SxxExx / Season N marker, if any."""
+    work = str(text or "").strip()
+    if not work:
+        return None
+    probe = work.replace(".", " ").replace("_", " ")
+    end: int | None = None
+    for pattern in (SEASON_EP, X_EP, SEASON_WORD):
+        match = pattern.search(probe)
+        if match:
+            end = match.end()
+            break
+    if end is None:
+        match = SEASON_ONLY.search(probe)
+        if match:
+            end = match.end()
+    if end is None:
+        return None
+    tail = probe[end:].strip(" -._\t")
+    # Drop a lone "Episode N" left after Season N stripping.
+    tail = EP_WORD.sub(" ", tail)
+    tail = " ".join(tail.split())
+    return tail or None
+
+
+# Pack/folder noise that can ride with keep-words (Complete Series, Full Season).
+_PACK_NOISE_WORDS = frozenset({
+    "series", "seasons", "season", "episode", "episodes", "eps", "espisodes",
+    "complete", "internal", "pack", "full", "disc", "disk", "vol", "volume",
+    "part", "cd", "batch",
+})
+
+
+def is_release_only_label(text: str) -> bool:
+    """True when ``text`` is only resolution/release/pack tokens (not a show name).
+
+    Single keep/pack words (``Episodes``, ``Internal``) stay usable show names;
+    multi-word pack phrases (``The Complete Series``) and strong tags (``1080p``)
+    do not.
+    """
+    raw_tokens = [
+        part.strip(" -()[]{}").lower()
+        for part in re.sub(r"[._]+", " ", str(text or "")).split()
+        if part.strip(" -()[]{}")
+    ]
+    tokens = [token for token in raw_tokens if token not in ARTICLES]
+    if not tokens:
+        return True
+    strong = (TAGS - CLEAN_TITLE_KEEP) | RESOLUTION_NUMBERS | RELEASE_CODEC_TAGS
+    weak = CLEAN_TITLE_KEEP | _PACK_NOISE_WORDS
+    junk = strong | weak
+    expanded: list[str] = []
+    for token in tokens:
+        parts = [part for part in re.split(r"-+", token) if part]
+        if not parts:
+            continue
+        if not all(part in junk for part in parts):
+            return False
+        expanded.extend(parts)
+    if not expanded:
+        return True
+    if any(part in strong for part in expanded):
+        return True
+    # Only weak pack words left — need a phrase (Complete Series), not "Episodes".
+    return len(expanded) >= 2
+
+
 def _set_subject(text: str) -> tuple[str | None, str | None]:
     """Franchise inside 'all of …' phrases, plus movie/show when the phrase names it."""
     stripped = text.strip()

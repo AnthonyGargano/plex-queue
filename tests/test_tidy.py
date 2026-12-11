@@ -335,6 +335,24 @@ def test_layout_expected_movie_path(tmp_path):
     assert expected == root / "Film (2020)" / "Film.2020.1080p.mkv"
 
 
+def test_expected_path_uses_show_before_episode_title(tmp_path):
+    """Episode titles after SxxExx must not become per-episode show folders."""
+    from plex_queue.library import copy_from_file
+
+    shows = tmp_path / "Shows"
+    source = (
+        tmp_path / "Movies" / "Bill Cosby" / "I Spy - S03E05 - Philotimo.mp4"
+    )
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"x")
+    copy = copy_from_file(source)
+    assert copy.show == "I Spy"
+    assert copy.title == "Philotimo"
+    assert copy.season == 3 and copy.episode == 5
+    dest = expected_path(copy, shows)
+    assert dest == shows / "I Spy" / "Season 03" / "I Spy S03E05.mp4"
+
+
 def test_layout_only_cleans_release_junk_movie_folders(tmp_path):
     from plex_queue.tidy import _layout_actions
 

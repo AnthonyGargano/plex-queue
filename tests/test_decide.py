@@ -139,11 +139,90 @@ def test_loose_file_keeps_its_episode_number():
     assert copy.season == 1
     assert copy.episode == 3
     assert copy.height == 720
+    assert copy.show == "Example Show"
     library = Library(None, [])
     library.loaded = True
     library.copies = [copy]
     found = library.find(parse_request("example show s01e03"))
     assert found == [copy]
+
+
+def test_loose_file_show_ignores_episode_title_tail():
+    copy = copy_from_file(
+        Path("H:/Movies3/Bill Cosby/I Spy - S01E01 - So Long, Patrick Henry.mp4")
+    )
+    assert copy.show == "I Spy"
+    assert "patrick" not in (copy.show or "").lower()
+    assert copy.season == 1 and copy.episode == 1
+
+
+def test_loose_file_tag_only_stem_uses_parent_show_folder(tmp_path):
+    show = tmp_path / "Example Show" / "Season 01"
+    show.mkdir(parents=True)
+    video = show / "1080p.S01E01.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Example Show"
+    assert copy.season == 1 and copy.episode == 1
+
+
+def test_loose_file_s01_dir_uses_grandparent_show(tmp_path):
+    show = tmp_path / "Example Show" / "S01"
+    show.mkdir(parents=True)
+    video = show / "S01E02.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Example Show"
+
+
+def test_loose_file_complete_series_stem_uses_parent_show(tmp_path):
+    show = tmp_path / "Breaking Bad" / "Season 01"
+    show.mkdir(parents=True)
+    video = show / "Complete.Series.S01E01.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Breaking Bad"
+
+
+def test_loose_file_rejects_complete_series_parent_folder(tmp_path):
+    pack = tmp_path / "The Complete Series" / "Season 01"
+    pack.mkdir(parents=True)
+    video = pack / "S01E01.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show != "The Complete"
+    assert copy.show != "Complete"
+    assert "complete" not in (copy.show or "").lower()
+
+
+def test_loose_file_rejects_complete_series_stem_and_parent(tmp_path):
+    pack = tmp_path / "The Complete Series" / "Season 01"
+    pack.mkdir(parents=True)
+    video = pack / "Complete.Series.S01E01.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Unknown Show"
+    assert "complete" not in copy.show.lower()
+
+
+def test_loose_file_rejects_pack_head_plus_episode_tail(tmp_path):
+    pack = tmp_path / "The Complete Series" / "Season 01"
+    pack.mkdir(parents=True)
+    video = pack / "Complete.Series.S01E01.Philotimo.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Unknown Show"
+    assert "philotimo" not in (copy.show or "").lower()
+
+
+def test_loose_file_rejects_empty_head_episode_tail_under_pack(tmp_path):
+    pack = tmp_path / "The Complete Series" / "Season 01"
+    pack.mkdir(parents=True)
+    video = pack / "S01E01.Philotimo.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.show == "Unknown Show"
+    assert copy.title == "Philotimo"
 
 
 def test_find_matches_movie_and_show_episode():

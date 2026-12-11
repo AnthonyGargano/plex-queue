@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -15,9 +16,12 @@ from plex_queue.place import cleaned_title, is_sample_or_trailer
 from plex_queue.titles import (
     Request,
     franchise_match,
+    is_release_only_label,
     parse_request,
     phrase_match,
     screen_height,
+    title_after_season,
+    title_before_season,
     tokenize,
     video_height,
 )
@@ -224,11 +228,54 @@ def copy_from_file(path: Path) -> Copy:
     kind = "episode" if parsed.season else "file"
     # Prefer a cleaned title for matching; keep the stem only as a fallback label.
     nice = cleaned_title(path.stem) or path.stem
-    show = nice if parsed.season else None
+    if not parsed.season:
+        return make_copy(
+            kind, nice, parsed.year, None, None, None,
+            video_height(path.stem), str(path),
+        )
+    # Show folder = text before SxxExx, not the episode title after it.
+    # "I Spy - S03E05 - Philotimo" → show "I Spy", title "Philotimo".
+    # Tag-only heads (1080p / REPACK / Complete) fall through to parent folders.
+    stem_head = title_before_season(path.stem)
+    show = _usable_show_head(stem_head) or ""
+    if not show:
+        show = _show_from_parent_folders(path) or ""
+    if not show:
+        # Never fall back to the full cleaned stem here — after a season marker
+        # it still carries pack words and/or the episode title as a fake show.
+        show = "Unknown Show"
+    ep_tail = title_after_season(path.stem)
+    title = (cleaned_title(ep_tail) or ep_tail) if ep_tail else show
     return make_copy(
-        kind, nice, parsed.year, show, parsed.season, parsed.episode,
+        kind, title, parsed.year, show, parsed.season, parsed.episode,
         video_height(path.stem), str(path),
     )
+
+
+def _usable_show_head(head: str | None) -> str | None:
+    if not head:
+        return None
+    # Check the raw head first — cleaned_title can strip "Series" and leave
+    # a lone keep-word like "Complete" that would look like a show name.
+    if is_release_only_label(head):
+        return None
+    cleaned = cleaned_title(head) or ""
+    if not cleaned or is_release_only_label(cleaned):
+        return None
+    return cleaned
+
+
+def _show_from_parent_folders(path: Path) -> str | None:
+    """When the stem has no usable show head, use Show/Season XX/file layout."""
+    parent = path.parent
+    name = parent.name.strip()
+    if re.match(r"(?i)^(?:season\s*\d+|s\d{1,2})\b", name):
+        name = parent.parent.name.strip()
+    if not name or re.match(r"(?i)^(?:season\s*\d+|s\d{1,2})\b", name):
+        return None
+    # Same raw-then-clean order as _usable_show_head so "Complete Series"
+    # parents are rejected before TRAILING_SHOW leaves a lone "Complete".
+    return _usable_show_head(name)
 
 
 def load_plex(path: Path) -> list[Copy]:

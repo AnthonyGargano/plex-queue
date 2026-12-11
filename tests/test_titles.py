@@ -8,6 +8,8 @@ from plex_queue.titles import (
     parse_request,
     phrase_match,
     screen_height,
+    title_after_season,
+    title_before_season,
     tokenize,
     video_height,
 )
@@ -19,6 +21,27 @@ def test_height_from_release_name():
     assert video_height("Movie.Name.4K.HDR") == 2160
     assert video_height("Movie.Name.720p.WEBRip") == 720
     assert video_height("Movie Name") is None
+
+
+def test_title_before_season_strips_episode_name():
+    assert title_before_season("I Spy - S03E05 - Philotimo") == "I Spy"
+    assert title_before_season("I Spy - S01E01 - So Long, Patrick Henry") == "I Spy"
+    assert title_before_season("Thomas the Tank Engine & Friends S02E10") == (
+        "Thomas the Tank Engine & Friends"
+    )
+    assert title_before_season("Show.Name.1x02.Episode.Title") == "Show Name"
+    assert title_before_season("Plain Movie Name 2020") is None
+    assert title_after_season("I Spy - S03E05 - Philotimo") == "Philotimo"
+    assert title_after_season("Show S01E02") is None
+    from plex_queue.titles import is_release_only_label
+
+    assert is_release_only_label("1080p")
+    assert is_release_only_label("Complete Series")
+    assert is_release_only_label("The Complete Series")
+    assert is_release_only_label("Full Season")
+    assert not is_release_only_label("Episodes")
+    assert not is_release_only_label("I Spy")
+    assert not is_release_only_label("Breaking Bad")
 
 
 def test_query_drops_articles_year_and_episode_code():
