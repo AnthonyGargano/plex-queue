@@ -2,7 +2,7 @@
 
 A Telegram bot on this PC. It reads the Plex library and the video drives, then talks to Deluge on the Ubuntu VM over an SSH tunnel. If UbuntuClean is off, the bot starts it and waits until SSH answers. The VM SSH host key is pinned in `data/ssh_known_hosts`; a changed key is refused. `/claim` is limited to a few attempts per hour, and `/deny` clears that person's pending title choice.
 
-Send a title in Telegram. A bare title is looked up on IMDB; you are asked movie or TV show only when the title is both, or the lookup is unsure. An IMDB link, such as `https://www.imdb.com/title/tt0133093/`, names the exact title and skips that question. A season or episode code is treated as a show.
+Send a title in Telegram. A bare title is looked up on IMDB; you are asked movie or TV show only when the title is both, or the lookup is unsure. When several IMDB titles match, the bot offers up to five numbered picks. An IMDB link, such as `https://www.imdb.com/title/tt0133093/`, names the exact title and skips that question. A season or episode code is treated as a show. Saying `Title movie` when IMDB only lists a TV show is challenged (reply with `tv show`, `S01`, or an IMDB link) instead of searching films blindly.
 
 - If a copy is already 1080p or higher, the bot tells you to check Plex and does not queue anything. A widescreen 1080p file is often stored as 1920x800; that still counts as 1080p.
 - "All of the Clerks movies", or a trilogy, looks up each movie. Anything already at 1080p is left alone. A missing movie, or one below 1080p, is queued by itself. The summary says how many were covered, queued, or left unfilled. Sets whose titles do not share a prefix (Dark Knight, Cornetto) use a built-in member list.
@@ -10,9 +10,11 @@ Send a title in Telegram. A bare title is looked up on IMDB; you are asked movie
 - If the copy on disk is below 1080p, and a 1080p or 4K release exists, that release is queued.
 - If you don't have it, it is queued. A 1080p release is preferred when one is available.
 - `/active`, `/queue`, and `/done` show Deluge. The owner can `/rm` a torrent.
-- Every 10 minutes, while the VM is already on, finished downloads are copied onto the shelf that title already lives on (kids, anime, documentary, standup, and the others), or onto that shelf when the release name says so. Otherwise they go to the movie or show drive with enough free space (2 GB left over). A show pack that also includes a theatrical movie (path contains “movie”/“film” and no season/episode markers) splits: episodes to the show shelf, the movie to the movie shelf. The copy on the VM is then removed, and Plex scans the new folder(s). Change the `import:` folders in `config.yaml` to pick the generic drives. File paths that climb out of the download folder, or that would write outside the chosen library root, are refused.
+- Every 10 minutes, while the VM is already on, finished downloads are copied onto the shelf that title already lives on (kids, anime, documentary, standup, and the others), or onto that shelf when the release name says so. Otherwise they go to the movie or show drive with enough free space (2 GB left over). A show pack that also includes a theatrical movie (path contains “movie”/“film” and no season/episode markers) splits: episodes to the show shelf, the movie to the movie shelf. A torrent labeled movie whose files are clearly a TV season pack (`SxxExx` episodes, season ≥ 1) is re-labeled as a show before shelving — it will not land under Movies. Extras/Bonus/Featurettes folders are skipped on import. The copy on the VM is then removed, and Plex scans the new folder(s). Change the `import:` folders in `config.yaml` to pick the generic drives. File paths that climb out of the download folder, or that would write outside the chosen library root, are refused.
 - After Plex is serving a higher-quality upgrade, the owner can `/upgrades` and `/drop` the old copy to the Recycle Bin (not hard-deleted).
-- Structured JSON events are logged on the `plex_queue.events` logger (`tidy.audit`, `tidy.apply`, `plex.refresh_all`, `import.cycle`, `upgrade.drop`, …). With `otel.enabled: true` and `pip install -e ".[otel]"`, those events (plus traces/metrics) export over OTLP to the local stack in [`observability/`](observability/) (Collector → Kafka + Prometheus/Loki/Tempo → Grafana).
+- Stuck downloads can get one alternate magnet (`boost`); siblings for the same title are cleared when an import finishes.
+- Optional English sidecar subtitles via OpenSubtitles.com (`opensubtitles:` in `config.yaml`) run in the background and via CLI `subs`.
+- Structured JSON events are logged on the `plex_queue.events` logger (`tidy.audit`, `tidy.apply`, `plex.refresh_all`, `import.cycle`, `import.relabel`, `upgrade.drop`, …). With `otel.enabled: true` and `pip install -e ".[otel]"`, those events (plus traces/metrics) export over OTLP to the local stack in [`observability/`](observability/) (Collector → Kafka + Prometheus/Loki/Tempo → Grafana).
 
 Other people can request titles after you `/allow` their Telegram id. Only the owner can remove torrents, tidy/refresh the library, or change who is allowed.
 
@@ -40,6 +42,7 @@ The owner can `/tidy` (or CLI `python -m plex_queue tidy`) to audit existing lib
 
 - Trust specialized shelves (kids, anime, christmas, documentary, standup, workouts).
 - Do not yank show extras / holiday episodes into movies or christmas just because of a title keyword.
+- Episode files use the show name **before** `SxxExx` (e.g. `I Spy - S01E01 - …` → show folder `I Spy`, not one folder per episode). Pack-junk or unusable heads become `Unknown Show` and moves are skipped.
 - Standup classification is narrow (person + special patterns); comedy movies are not auto-filed as standup.
 
 ### List / apply / skip
@@ -103,11 +106,18 @@ Do not put your user profile (e.g. `C:\Users\…`) in a Plex library path — fu
 .\.venv\Scripts\python.exe -m plex_queue tidy apply orphans
 .\.venv\Scripts\python.exe -m plex_queue tidy skip renames all
 .\.venv\Scripts\python.exe -m plex_queue refresh      # full Plex refresh + progress
+.\.venv\Scripts\python.exe -m plex_queue boost        # stuck torrents → one alternate each
+.\.venv\Scripts\python.exe -m plex_queue subs         # OpenSubtitles status (needs opensubtitles:)
+.\.venv\Scripts\python.exe -m plex_queue subs once    # download one English-subtitle batch
 ```
+
+## English subtitles (optional)
+
+Add an `opensubtitles:` block to `config.yaml` (see `config.example.yaml`). Register an API consumer at [OpenSubtitles.com](https://www.opensubtitles.com/en/consumers). When enabled, a background worker fills missing English `.srt` sidecars on a timer; `subs status` / `subs once` are owner CLI helpers. Omit the block (or `enabled: false`) to disable.
 
 ## Telegram (owner extras)
 
-`/rm`, `/rmdata`, `/scan`, `/refresh`, `/upgrades`, `/drop`, `/keep`, `/tidy …`, `/import`, `/allow`, `/deny`, `/users`, `/sort`
+`/rm`, `/rmdata`, `/scan`, `/refresh`, `/upgrades`, `/drop`, `/keep`, `/tidy …`, `/import`, `/boost`, `/subs`, `/requests`, `/allow`, `/deny`, `/users`, `/sort`
 
 Guests who are `/allow`ed can request titles and view queue status; they cannot tidy, refresh, or remove torrents.
 
