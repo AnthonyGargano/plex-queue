@@ -95,6 +95,10 @@ class Ledger:
             title_key = _title_key_for_label(label)
             if title_key:
                 current["title_key"] = title_key
+            else:
+                # Kind/season change (e.g. movie → multi-season show) must not
+                # keep a stale movie|… or show|…sNN key.
+                current.pop("title_key", None)
             if requested_by:
                 current["requested_by"] = int(requested_by)
                 stamp = str(requested_at or "").strip()

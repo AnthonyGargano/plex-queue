@@ -715,7 +715,8 @@ def build_application(
             pending[uid] = result.query
             pending_follow.pop(uid, None)
             pending_picks.pop(uid, None)
-            await reply(update, result.text, CHOOSE)
+            markup = CHOOSE if result.with_choose else None
+            await reply(update, result.text, markup)
             return
         if isinstance(result, TitlePick):
             pending_picks[uid] = result

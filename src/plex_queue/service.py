@@ -85,6 +85,9 @@ RECENT_WINDOWS = {
 class Clarify:
     query: str
     text: str
+    # When False, Telegram omits the Movie/TV buttons (avoids looping on a
+    # movie cue that IMDB already contradicted).
+    with_choose: bool = True
 
 
 @dataclass(frozen=True)
@@ -401,20 +404,32 @@ class Service:
         # Known films never season-fill, even after kind / pack cues.
         title = " ".join(str(display or " ".join(parsed.tokens)).split())
         me = all_of_me_title(title)
+        film = None if me else film_show_title(title)
         if me and parsed.season is None and parsed.episode is None:
             parsed = Request(
                 parsed.raw, tuple(tokenize(me)), parsed.year, parsed.season,
                 parsed.episode, "movie", parsed.imdb_id, False, None,
                 parsed.collection_limit,
             )
-        else:
-            film = film_show_title(title)
-            if film and parsed.season is None and parsed.episode is None:
-                parsed = Request(
-                    parsed.raw, tuple(tokenize(film)), parsed.year,
-                    parsed.season, parsed.episode, "movie", parsed.imdb_id,
-                    False, None, parsed.collection_limit,
-                )
+        elif film and parsed.season is None and parsed.episode is None:
+            parsed = Request(
+                parsed.raw, tuple(tokenize(film)), parsed.year,
+                parsed.season, parsed.episode, "movie", parsed.imdb_id,
+                False, None, parsed.collection_limit,
+            )
+        # Explicit "Title movie" when IMDB only has a TV show — do not search films.
+        if (
+            parsed.kind == "movie"
+            and not parsed.imdb_id
+            and parsed.season is None
+            and parsed.episode is None
+            and not brief
+            and not me
+            and not film
+        ):
+            conflict = _movie_cue_but_imdb_show(title, query=title)
+            if conflict is not None:
+                return conflict
         self._capture_request(parsed, display or title)
         if parsed.collection and not brief:
             if parsed.kind == "show":
@@ -2216,6 +2231,49 @@ def _clarify(query: str) -> Clarify:
         query.strip(),
         f'I couldn\'t tell whether "{shown}" is a movie or a TV show.\n'
         'Or send "Title movie", "Title tv show", "Title S01", or an IMDB link.',
+    )
+
+
+def _movie_cue_but_imdb_show(
+    title: str,
+    *,
+    query: str,
+    suggest=None,
+) -> Clarify | None:
+    """When the user forced movie but IMDB only lists this title as a TV show."""
+    from plex_queue.imdb import suggest_identities
+    from plex_queue.titles import is_year
+
+    shown = " ".join(str(title or "").split())
+    if len("".join(tokenize(shown))) < 3:
+        return None
+    lookup = suggest or suggest_identities
+    try:
+        options = lookup(shown)
+    except (OSError, urllib.error.URLError, TimeoutError):
+        return None
+    want = [token for token in tokenize(shown) if not is_year(token)]
+    exact_show: list[Identity] = []
+    exact_movie: list[Identity] = []
+    for option in options:
+        words = [token for token in tokenize(option.title) if not is_year(token)]
+        if words != want:
+            continue
+        if option.kind == "show":
+            exact_show.append(option)
+        elif option.kind == "movie":
+            exact_movie.append(option)
+    if not exact_show or exact_movie:
+        return None
+    hit = exact_show[0]
+    year = f" ({hit.year})" if hit.year else ""
+    bare = hit.title or shown
+    return Clarify(
+        (query or bare).strip(),
+        f'You asked for a movie, but IMDB lists "{bare}{year}" as a TV show.\n'
+        f'Reply "{bare} tv show", "{bare} S01", or a TV IMDB link. '
+        f"For a film with the same name, send that movie's IMDB link.",
+        with_choose=False,
     )
 
 

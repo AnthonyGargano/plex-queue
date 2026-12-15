@@ -15,6 +15,7 @@ from plex_queue.place import (
     bundled_movie_label,
     cleaned_title,
     confined,
+    detect_show_pack_label,
     general_dirs,
     is_bundled_movie,
     is_complete,
@@ -210,6 +211,214 @@ def test_pack_file_groups_keeps_pure_show_together():
     groups = pack_file_groups(download, Label("show", "Example Show", season=1))
     assert len(groups) == 1
     assert groups[0][0].kind == "show"
+
+
+def test_detect_show_pack_label_from_episode_files():
+    download = Download(
+        "a" * 40,
+        "The.Offer.S01.1080p",
+        "/dl",
+        (
+            RemoteFile("The.Offer.S01E01.The.Offer.mkv", 10),
+            RemoteFile("The.Offer.S01E02.Warning.mkv", 11),
+            RemoteFile("The.Offer.S01E03.Rinse.mkv", 12),
+        ),
+    )
+    label = detect_show_pack_label(download)
+    assert label is not None
+    assert label.kind == "show"
+    assert "Offer" in label.title
+    assert label.season == 1
+
+
+def test_pack_file_groups_overrides_movie_label_for_season_pack():
+    download = Download(
+        "b" * 40,
+        "The.Offer.S01",
+        "/dl",
+        (
+            RemoteFile("The.Offer.S01E01.mkv", 10),
+            RemoteFile("The.Offer.S01E02.mkv", 11),
+        ),
+    )
+    groups = pack_file_groups(download, Label("movie", "The Offer"))
+    assert len(groups) == 1
+    assert groups[0][0].kind == "show"
+    assert "Offer" in groups[0][0].title
+
+
+def test_detect_show_pack_ignores_extras_clip_beside_movie():
+    download = Download(
+        "c" * 40,
+        "Example.Story.2019.1080p",
+        "/dl",
+        (
+            RemoteFile("Example.Story.2019.1080p.mkv", 100),
+            RemoteFile("Extras/Deleted.Scene.S01E01.mkv", 5),
+        ),
+    )
+    assert detect_show_pack_label(download) is None
+    groups = pack_file_groups(download, Label("movie", "Example Story", 2019))
+    assert len(groups) == 1
+    assert groups[0][0].kind == "movie"
+
+
+def test_detect_show_pack_ignores_flat_bonus_clips_beside_movie():
+    download = Download(
+        "d" * 40,
+        "Example.Story.2019",
+        "/dl",
+        (
+            RemoteFile("Example.Story.2019.1080p.mkv", 100),
+            RemoteFile("Deleted.Scene.S00E01.mkv", 5),
+            RemoteFile("Interview.S00E02.mkv", 5),
+            RemoteFile("Gag.Reel.S00E03.mkv", 5),
+            RemoteFile("Commentary.S00E04.mkv", 5),
+        ),
+    )
+    assert detect_show_pack_label(download) is None
+
+
+def test_detect_show_pack_ignores_feature_plus_many_sxx_bonuses():
+    download = Download(
+        "g" * 40,
+        "Example.Story.2019",
+        "/dl",
+        (
+            RemoteFile("Example.Story.2019.1080p.mkv", 100),
+            RemoteFile("Bonus.One.S01E99.mkv", 5),
+            RemoteFile("Bonus.Two.S01E98.mkv", 5),
+            RemoteFile("Bonus.Three.S01E97.mkv", 5),
+            RemoteFile("Bonus.Four.S01E96.mkv", 5),
+        ),
+    )
+    assert detect_show_pack_label(download) is None
+
+
+def test_detect_show_pack_prefers_ledger_title_over_bare_episode_names():
+    download = Download(
+        "e" * 40,
+        "COMPLETE.SERIES.1080p",
+        "/dl",
+        (
+            RemoteFile("S01E01.mkv", 10),
+            RemoteFile("S01E02.mkv", 11),
+        ),
+    )
+    label = detect_show_pack_label(download, preferred_title="The Offer")
+    assert label is not None
+    assert label.kind == "show"
+    assert label.title == "The Offer"
+    assert label.season == 1
+
+
+def test_import_relabels_movie_season_pack_to_shows(tmp_path):
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    movies.mkdir()
+    shows.mkdir()
+    digest = "of" * 20
+    ep1 = "The.Offer.S01E01.mkv"
+    ep2 = "The.Offer.S01E02.mkv"
+    download = Download(
+        digest,
+        "The.Offer.S01.1080p",
+        "/home/ttt/Downloads",
+        (RemoteFile(ep1, 3), RemoteFile(ep2, 3)),
+    )
+    transport = _Transport({
+        f"/home/ttt/Downloads/{ep1}": b"ep1",
+        f"/home/ttt/Downloads/{ep2}": b"ep2",
+    })
+    importer = _importer(
+        tmp_path, _Deluge([download], {digest}), transport, _Plex(),
+        [movies], None, free=100 * 1024 ** 3,
+    )
+    importer.show_dirs = [shows]
+    importer.movie_dirs = [movies]
+    importer.ledger.remember(digest, Label("movie", "The Offer"))
+    importer.cycle(notify=False)
+    assert (shows / "The Offer" / "Season 01" / ep1).read_bytes() == b"ep1"
+    assert (shows / "The Offer" / "Season 01" / ep2).read_bytes() == b"ep2"
+    assert not any(movies.rglob("*.mkv"))
+    remembered = importer.ledger.label(digest)
+    assert remembered is not None
+    assert remembered.kind == "show"
+
+
+def test_plan_skips_extras_dir_so_show_import_is_not_blocked():
+    download = Download(
+        "f" * 40,
+        "The.Offer.Complete",
+        "/home/ttt/Downloads",
+        (
+            RemoteFile("The.Offer.S01E01.mkv", 10),
+            RemoteFile("The.Offer.S02E01.mkv", 11),
+            RemoteFile("Extras/Behind.The.Scenes.mkv", 5),
+        ),
+    )
+    # Multi-season show label (season=None) used to fail on the Extras file.
+    jobs, error = plan(
+        download,
+        Label("show", "The Offer"),
+        Path("/library/Shows"),
+    )
+    assert error is None
+    assert len(jobs) == 2
+    assert all("Extras" not in str(job.local) for job in jobs)
+
+
+def test_remember_relabel_clears_stale_movie_title_key(tmp_path):
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "tk" * 20
+    ledger.remember(digest, Label("movie", "The Offer", 2022))
+    assert (ledger.state(digest) or {}).get("title_key", "").startswith("movie|")
+    ledger.remember(digest, Label("show", "The Offer"))  # multi-season, no season
+    state = ledger.state(digest) or {}
+    assert "title_key" not in state or not state.get("title_key")
+    assert ledger.label(digest).kind == "show"
+
+
+def test_import_relabel_clears_movie_replace_path(tmp_path):
+    movies = tmp_path / "Movies4"
+    shows = tmp_path / "Shows4"
+    movies.mkdir()
+    shows.mkdir()
+    old = movies / "Old Offer (2022)" / "old.mkv"
+    old.parent.mkdir()
+    old.write_bytes(b"old")
+    digest = "rp" * 20
+    ep1 = "The.Offer.S01E01.mkv"
+    ep2 = "The.Offer.S01E02.mkv"
+    download = Download(
+        digest,
+        "The.Offer.S01.1080p",
+        "/home/ttt/Downloads",
+        (RemoteFile(ep1, 3), RemoteFile(ep2, 3)),
+    )
+    transport = _Transport({
+        f"/home/ttt/Downloads/{ep1}": b"ep1",
+        f"/home/ttt/Downloads/{ep2}": b"ep2",
+    })
+    importer = _importer(
+        tmp_path, _Deluge([download], {digest}), transport, _Plex(),
+        [movies], None, free=100 * 1024 ** 3,
+    )
+    importer.show_dirs = [shows]
+    importer.movie_dirs = [movies]
+    importer.ledger.remember(
+        digest,
+        Label("movie", "The Offer"),
+        replace_path=str(old),
+        replace_height=720,
+    )
+    importer.cycle(notify=False)
+    state = importer.ledger.state(digest)
+    assert state is not None
+    assert not state.get("replace_path")
+    assert not state.get("upgrade_status")
+    assert (shows / "The Offer" / "Season 01" / ep1).exists()
+    assert old.exists()
 
 
 def test_import_splits_mixed_show_and_movie_pack(tmp_path):

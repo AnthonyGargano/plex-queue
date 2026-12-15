@@ -21,6 +21,7 @@ from plex_queue.place import (
     cleaned_title,
     common_parent,
     confined,
+    detect_show_pack_label,
     gb,
     pack_file_groups,
     parse_finished,
@@ -294,14 +295,53 @@ class Importer:
         self._note_download_finished(download)
         label = self.ledger.label(download.hash)
         if label is None:
-            return self._once(
-                download.hash,
-                "waiting_label",
-                "Finished, and I don't know whether it is a movie or a show:\n"
-                f"{download.hash[:6]}  {download.name}\n"
-                f"Reply: movie {download.hash[:6]}\n"
-                f"or: show {download.hash[:6]}",
-            ), []
+            # Prefer file content over waiting when the pack is clearly TV.
+            inferred = detect_show_pack_label(download)
+            if inferred is not None:
+                self.ledger.remember(download.hash, inferred)
+                label = inferred
+                log.info(
+                    "import labeled %s as show from episode files (%s)",
+                    download.hash[:8], inferred.title,
+                )
+            else:
+                return self._once(
+                    download.hash,
+                    "waiting_label",
+                    "Finished, and I don't know whether it is a movie or a show:\n"
+                    f"{download.hash[:6]}  {download.name}\n"
+                    f"Reply: movie {download.hash[:6]}\n"
+                    f"or: show {download.hash[:6]}",
+                ), []
+        elif label.kind == "movie":
+            # Explicit movie label must not shelve a season pack into Movies.
+            inferred = detect_show_pack_label(
+                download, preferred_title=label.title,
+            )
+            if inferred is not None:
+                log.info(
+                    "import relabeled %s from movie to show (%s) — episode files in torrent",
+                    download.hash[:8], inferred.title,
+                )
+                self.ledger.remember(download.hash, inferred)
+                # Drop movie upgrade target — it must not follow a show import.
+                if state.get("replace_path") or state.get("upgrade_status"):
+                    self.ledger.mark(
+                        download.hash,
+                        replace_path=None,
+                        replace_height=None,
+                        upgrade_status=None,
+                    )
+                    state = self.ledger.state(download.hash) or state
+                label = inferred
+                emit(
+                    "import.relabel",
+                    status="ok",
+                    info_hash=download.hash[:16],
+                    from_kind="movie",
+                    to_kind="show",
+                    title=inferred.title,
+                )
         from plex_queue.tidy import import_dirs
 
         groups = pack_file_groups(download, label)

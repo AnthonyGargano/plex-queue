@@ -35,8 +35,10 @@ from plex_queue.titles import (
     X_EP,
     YEAR,
     _set_subject,
+    is_release_only_label,
     is_year,
     parse_request,
+    title_before_season,
     unwrap_user_cue_brackets,
 )
 
@@ -50,6 +52,11 @@ _GENERIC_PACK_DIR = re.compile(
     re.IGNORECASE,
 )
 _MOVIE_WORD = re.compile(r"\b(?:movies?|films?)\b", re.IGNORECASE)
+# Parent folders that hold bonus clips, not main-feature / episode video.
+_PACK_EXTRA_DIR = re.compile(
+    r"^(?:extras?|bonus|featurettes?|samples?|trailers?|proof|screens?)$",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class RemoteFile:
@@ -428,6 +435,84 @@ def bundled_movie_label(relative: str) -> Label:
     return Label("movie", safe_name(path.stem), None)
 
 
+def detect_show_pack_label(
+    download: Download,
+    preferred_title: str | None = None,
+) -> Label | None:
+    """Return a show Label when the finished files are clearly TV episodes.
+
+    Used when a torrent was labeled movie (or unlabeled) but the payload has
+    ``SxxExx`` episode files — e.g. "The Offer" season pack queued as a movie.
+    Bonus/extras clips and season-only paths do not count. Every counted video
+    must be a real episode (season >= 1), so a feature plus flat ``S00`` /
+    ``SxxExx`` bonuses cannot flip a movie into Shows.
+    """
+    videos: list[RemoteFile] = []
+    for item in download.files:
+        if _extra(item.path) or _under_pack_extra_dir(item.path):
+            continue
+        if Path(item.path).suffix.lower() in VIDEO_EXTENSIONS:
+            videos.append(item)
+    if not videos:
+        return None
+
+    episode_rows: list[tuple[RemoteFile, object]] = []
+    for item in videos:
+        text = item.path.replace("\\", " ").replace("/", " ")
+        parsed = parse_request(text)
+        # Require SxxExx with season >= 1 (not specials-only / bare Sxx).
+        if (
+            parsed.season is not None
+            and parsed.episode is not None
+            and int(parsed.season) >= 1
+        ):
+            episode_rows.append((item, parsed))
+    if not episode_rows:
+        return None
+    # Every counted video must be an episode — no mixed feature/bonus packs.
+    if len(episode_rows) != len(videos):
+        return None
+
+    show_title = ""
+    preferred = " ".join(str(preferred_title or "").split())
+    if preferred:
+        cleaned = cleaned_title(preferred) or preferred
+        if cleaned and not is_release_only_label(cleaned):
+            show_title = cleaned
+    if not show_title:
+        for item, _parsed in episode_rows:
+            head = title_before_season(Path(item.path).stem)
+            if not head or is_release_only_label(head):
+                continue
+            cleaned = cleaned_title(head) or head
+            if cleaned and not is_release_only_label(cleaned):
+                show_title = cleaned
+                break
+    if not show_title:
+        show_title = cleaned_title(download.name) or download.name
+        # Download name may still be a release string; require a usable head.
+        head = title_before_season(show_title) or show_title
+        show_title = cleaned_title(head) or head
+        if not show_title or is_release_only_label(show_title):
+            return None
+
+    seasons = {
+        int(parsed.season)
+        for _item, parsed in episode_rows
+        if getattr(parsed, "season", None) is not None
+    }
+    season = next(iter(seasons)) if len(seasons) == 1 else None
+    return Label("show", show_title, None, season, None)
+
+
+def _under_pack_extra_dir(path: str) -> bool:
+    """True when any parent folder is Extras/Bonus/Featurettes (etc.)."""
+    parts = Path(str(path).replace("\\", "/")).parts
+    if len(parts) < 2:
+        return False
+    return any(_PACK_EXTRA_DIR.match(part.strip()) for part in parts[:-1])
+
+
 def pack_file_groups(
     download: Download,
     label: Label,
@@ -435,8 +520,16 @@ def pack_file_groups(
     """Split a show pack into episode + bundled-movie groups when both exist.
 
     Pure show or pure movie torrents stay one group with the original label.
+    A movie label is overridden when the files are clearly a TV season pack.
     Subtitle sidecars stay with the video stem they match.
     """
+    if label.kind == "movie":
+        show_label = detect_show_pack_label(
+            download, preferred_title=label.title,
+        )
+        if show_label is None:
+            return [(label, download.files)]
+        label = show_label
     if label.kind != "show":
         return [(label, download.files)]
 
@@ -506,7 +599,9 @@ def plan(
     subtitles = []
     source = download.files if files is None else files
     for item in source:
-        if _extra(item.path):
+        # Skip sample/trailer stems and Extras/Bonus/Featurettes folders —
+        # those must not block season placement or land in Season NN.
+        if _extra(item.path) or _under_pack_extra_dir(item.path):
             continue
         if safe_relative(item.path) is None:
             return [], (

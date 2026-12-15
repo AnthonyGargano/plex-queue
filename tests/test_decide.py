@@ -13,7 +13,7 @@ from plex_queue.models import Copy, Hit, Torrent, pick_for_removal
 from plex_queue.library import Library, copy_from_file
 from plex_queue.search import matching_hits
 from plex_queue.imdb import Identity, collection_from_rows
-from plex_queue.service import Clarify, FollowUp, Service
+from plex_queue.service import Clarify, FollowUp, Service, _movie_cue_but_imdb_show
 from plex_queue.titles import parse_request
 
 
@@ -411,6 +411,43 @@ def test_bare_all_of_title_asks_movie_or_show():
         "all of ted lasso", kind_lookup=lambda _query: None,
     )
     assert isinstance(result, Clarify)
+
+
+def test_movie_cue_but_imdb_only_show_clarifies():
+    hit = Identity("tt11833768", "The Offer", 2022, "show")
+    result = _movie_cue_but_imdb_show(
+        "The Offer",
+        query="The Offer",
+        suggest=lambda _title: [hit],
+    )
+    assert isinstance(result, Clarify)
+    assert "TV show" in result.text
+    assert "IMDB" in result.text
+    assert result.with_choose is False
+
+
+def test_movie_cue_skipped_when_imdb_also_has_movie():
+    options = [
+        Identity("tt11833768", "The Offer", 2022, "show"),
+        Identity("tt99999999", "The Offer", 1990, "movie"),
+    ]
+    assert _movie_cue_but_imdb_show(
+        "The Offer",
+        query="The Offer",
+        suggest=lambda _title: options,
+    ) is None
+
+
+def test_explicit_movie_query_challenges_imdb_show_only(monkeypatch):
+    library = Library(None, [])
+    library.loaded = True
+    monkeypatch.setattr(
+        "plex_queue.imdb.suggest_identities",
+        lambda _title, **_kw: [Identity("tt11833768", "The Offer", 2022, "show")],
+    )
+    result = Service(library, _Search([]), _Deluge()).request("The offer movie")
+    assert isinstance(result, Clarify)
+    assert "TV show" in result.text
 
 
 def test_collection_summary_counts_deluge_as_in_progress_not_owned():
