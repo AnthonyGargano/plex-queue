@@ -26,6 +26,7 @@ from plex_queue.place import (
     confined,
     under_roots,
 )
+from plex_queue.plexdb import read_plex
 from plex_queue.signed_state import read_signed_json, write_signed_json
 from plex_queue.titles import parse_request
 from plex_queue.upgrades import path_key
@@ -38,6 +39,8 @@ _SKIP_DIRS = frozenset({
     "featurettes", "samples", "sample", "subs", "subtitles",
 })
 _MAX_FAILS = 3
+_PLEX_ENGLISH_TTL = 60.0
+_plex_english_cache: tuple[float, str, frozenset[str] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -342,9 +345,11 @@ def subtitle_dest(video: Path) -> Path:
 def has_english_sub(video: Path, plex_db: Path | None) -> bool:
     if _sidecar_english(video):
         return True
-    if plex_db is not None and _plex_has_english(video, plex_db):
-        return True
-    return False
+    if plex_db is None:
+        return False
+    # Unknown (DB busy) counts as covered so a blip cannot spend quota.
+    known = _plex_has_english(video, plex_db)
+    return True if known is None else known
 
 
 def iter_library_videos(roots: tuple[Path, ...] | list[Path]):
@@ -390,13 +395,33 @@ def _sidecar_english(video: Path) -> bool:
     return False
 
 
-def _plex_has_english(video: Path, plex_db: Path) -> bool:
+def _plex_has_english(video: Path, plex_db: Path) -> bool | None:
     if not plex_db.is_file():
         return False
-    target = path_key(video)
+    keys = _plex_english_keys(plex_db)
+    if keys is None:
+        return None
+    return path_key(video) in keys
+
+
+def _plex_english_keys(plex_db: Path) -> frozenset[str] | None:
+    """Paths Plex already lists with an English subtitle stream.
+
+    Cached briefly so a subtitle cycle does not reopen the live DB per video.
+    ``None`` means the DB could not be read.
+    """
+    global _plex_english_cache
+    now = time.monotonic()
+    cache_key = str(plex_db)
+    cached = _plex_english_cache
+    if cached is not None:
+        stamped, key, value = cached
+        if key == cache_key and now - stamped < _PLEX_ENGLISH_TTL:
+            return value
     try:
-        with sqlite3.connect(f"file:{plex_db}?mode=ro", uri=True) as conn:
-            rows = conn.execute(
+        rows = read_plex(
+            plex_db,
+            lambda conn: conn.execute(
                 """
                 SELECT mp.file,
                        COALESCE(ms.language, ''),
@@ -405,15 +430,18 @@ def _plex_has_english(video: Path, plex_db: Path) -> bool:
                 JOIN media_parts AS mp ON mp.id = ms.media_part_id
                 WHERE ms.stream_type = 3
                 """
-            ).fetchall()
-    except sqlite3.Error:
-        return False
+            ).fetchall(),
+        )
+    except (OSError, sqlite3.Error):
+        _plex_english_cache = (now, cache_key, None)
+        return None
+    found: set[str] = set()
     for file_path, language, code in rows:
-        if path_key(file_path or "") != target:
-            continue
         if _is_english_tag(language) or _is_english_tag(code):
-            return True
-    return False
+            found.add(path_key(file_path or ""))
+    value = frozenset(found)
+    _plex_english_cache = (now, cache_key, value)
+    return value
 
 
 def _is_english_tag(value: str) -> bool:

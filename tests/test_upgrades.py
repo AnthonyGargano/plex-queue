@@ -221,6 +221,18 @@ def test_malformed_plex_db_does_not_abort_import_cycle(tmp_path):
     assert not any("Import cycle stopped early" in note for note in notes)
     assert any("Skipped upgrade checks this cycle" in note for note in notes)
     assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+    again = importer.cycle(notify=False)
+    assert not any("Skipped upgrade checks this cycle" in note for note in again)
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+    db.unlink()
+    # Readable again, but the new file is not indexed yet — stay awaiting_plex.
+    _plex_versions(db, [(1, str(old), 900, 384)])
+    recovered = importer.cycle(notify=False)
+    assert not any("Skipped upgrade checks this cycle" in note for note in recovered)
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+    db.write_bytes(b"not a sqlite database")
+    relapsed = importer.cycle(notify=False)
+    assert any("Skipped upgrade checks this cycle" in note for note in relapsed)
 
 
 def test_malformed_plex_db_does_not_abort_note_files_refresh(tmp_path):
@@ -275,8 +287,12 @@ def test_malformed_plex_db_does_not_abort_note_files_refresh(tmp_path):
     notes = importer.cycle(notify=False)
     assert not any("Import cycle stopped early" in note for note in notes)
     assert ledger.state(digest)["status"] == "imported"
-    assert library.loaded
+    # Cold Plex-only warm must stay unloaded so find() walks disk next.
+    assert not library.loaded
     assert any("Plex index skipped" in note for note in library.notes)
+    assert any("Skipped refreshing the local library index" in note for note in notes)
+    again = importer.cycle(notify=False)
+    assert not any("Skipped refreshing the local library index" in note for note in again)
 
 
 def test_idle_cycle_stays_quiet_while_upgrades_are_pending(tmp_path):

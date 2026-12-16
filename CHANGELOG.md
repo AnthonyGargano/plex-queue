@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Live Plex DB reads use a WAL-aware read-only connection with busy timeout and short retries, instead of `immutable=1` (which ignored the WAL and often looked “malformed” while Plex was writing). Import upgrade/index skip notices ping once per outage, not every 10-minute cycle.
 - Christmas shelf routing recognizes more movie titles (Bad Santa, Jingle All the Way, Elf, Spirited, …) for import and tidy moves, still without treating “Roman Holiday” as Christmas.
 - Standup specials (George Carlin / First Last: … titles, known comedians) import and tidy onto the Standup shelf from Movies or Documentary, without yanking franchises like Star Wars.
 - Standup routing keeps bio docs and Mark Twain Prize ceremonies out, and recognizes more working comedians so tidy recovery does not yank real specials back to Movies.

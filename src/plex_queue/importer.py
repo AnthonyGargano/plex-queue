@@ -35,12 +35,16 @@ from plex_queue.upgrades import (
     path_key,
     plex_new_height,
     plex_new_is_best,
+    plex_parts_by_item,
     plex_paths_known,
     plex_share_item,
     video_locals,
 )
 
 log = logging.getLogger(__name__)
+
+_PLEX_BUSY_UPGRADES = "__plex_db_busy_upgrades__"
+_PLEX_BUSY_INDEX = "__plex_db_busy_index__"
 
 
 class Importer:
@@ -229,24 +233,49 @@ class Importer:
                     self.ledger.mark(info_hash, scanned=True)
             if self.library is not None:
                 # Fold new files into the index; avoid a full multi-drive walk.
+                # note_files keeps going from disk if Plex is busy, and records
+                # that skip on library.notes instead of raising.
+                was_loaded = bool(getattr(self.library, "loaded", False))
                 try:
                     self.library.note_files(scan_dirs)
                 except (OSError, sqlite3.Error) as exc:
                     log.warning("library note_files skipped: %s", public_error(exc))
-                    notes.append(
-                        "Skipped refreshing the local library index this cycle — "
-                        f"Plex database was busy or unreadable ({public_error(exc)})."
+                    skipped = True
+                    reason = public_error(exc)
+                    recovered = False
+                else:
+                    # note_files only re-reads Plex when the index is cold.
+                    warmed = not was_loaded
+                    skipped = warmed and any(
+                        "Plex index skipped" in item
+                        for item in (self.library.notes or [])
                     )
+                    recovered = warmed and not skipped
+                    reason = "database busy or unreadable"
+                if skipped:
+                    note = self._note_plex_busy(
+                        _PLEX_BUSY_INDEX,
+                        "Skipped refreshing the local library index this cycle — "
+                        f"Plex database was busy or unreadable ({reason}).",
+                    )
+                    if note:
+                        notes.append(note)
+                elif recovered:
+                    self._clear_plex_busy(_PLEX_BUSY_INDEX)
         try:
             notes.extend(self._promote_upgrades())
         except (OSError, sqlite3.Error) as exc:
-            # Live Plex DB reads often spit "database disk image is malformed"
-            # while PMS is writing. Do not abort the whole import cycle for that.
+            # Live Plex DB reads can fail while PMS is writing. Do not abort
+            # the whole import cycle; retry next cycle, but ping only once.
             log.warning("upgrade promotion skipped: %s", public_error(exc))
-            notes.append(
+            note = self._note_plex_busy(
+                _PLEX_BUSY_UPGRADES,
                 "Skipped upgrade checks this cycle — Plex database was busy or "
-                f"unreadable ({public_error(exc)}). Will retry next cycle."
+                f"unreadable ({public_error(exc)}). Will retry next cycle.",
             )
+            if note:
+                notes.append(note)
+        self._clear_plex_busy_if_readable()
         # Retry sibling cleanup only while a boost_group remains (failed remove).
         for info_hash, state in self.ledger.states().items():
             if state.get("status") not in {"imported", "copied"}:
@@ -813,6 +842,34 @@ class Importer:
                 "file to confirm in Plex."
             )
         return None
+
+    def _note_plex_busy(self, key: str, note: str) -> str | None:
+        """Return ``note`` only the first time this Plex-busy outage is seen."""
+        current = self.ledger.state(key) or {}
+        if current.get("status") == "plex_busy" and current.get("note") == note:
+            return None
+        self.ledger.mark(key, status="plex_busy", note=note)
+        return note
+
+    def _clear_plex_busy(self, key: str) -> None:
+        current = self.ledger.state(key) or {}
+        if current.get("status") == "plex_busy":
+            self.ledger.mark(key, status="ok", note="")
+
+    def _clear_plex_busy_if_readable(self) -> None:
+        """Clear skip markers only after a live Plex read actually succeeds."""
+        busy = any(
+            (self.ledger.state(key) or {}).get("status") == "plex_busy"
+            for key in (_PLEX_BUSY_UPGRADES, _PLEX_BUSY_INDEX)
+        )
+        if not busy or self.plex_db is None or not Path(self.plex_db).exists():
+            return
+        try:
+            plex_parts_by_item(Path(self.plex_db))
+        except (OSError, sqlite3.Error):
+            return
+        self._clear_plex_busy(_PLEX_BUSY_UPGRADES)
+        self._clear_plex_busy(_PLEX_BUSY_INDEX)
 
     def _once(self, info_hash: str, status: str, note: str, **extra) -> str | None:
         current = self.ledger.state(info_hash) or {}

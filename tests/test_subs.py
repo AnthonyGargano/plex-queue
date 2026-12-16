@@ -278,6 +278,17 @@ def test_plex_embedded_english_ietf_tag(tmp_path):
     assert has_english_sub(video, db)
 
 
+def test_unreadable_plex_db_does_not_treat_video_as_missing_english(tmp_path):
+    root = tmp_path / "Movies"
+    root.mkdir()
+    video = root / "Example.mkv"
+    video.write_bytes(b"video")
+    db = tmp_path / "plex.db"
+    db.write_bytes(b"not a sqlite database")
+    # Fail closed: a busy/unreadable Plex DB must not spend OpenSubtitles quota.
+    assert has_english_sub(video, db)
+
+
 def test_priority_batch_does_not_jump_library_cursor(tmp_path):
     root = tmp_path / "Movies"
     root.mkdir()

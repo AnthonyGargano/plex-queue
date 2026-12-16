@@ -22,6 +22,7 @@ from plex_queue.place import (
     survey,
     under_roots,
 )
+from plex_queue.plexdb import read_plex
 from plex_queue.plexscan import load_sections, section_id
 from plex_queue.titles import (
     RESOLUTION_NUMBERS,
@@ -2066,9 +2067,8 @@ def _plex_genres_and_ratings(
     """Return (genres_by_path, content_rating_by_path) from the Plex DB."""
     if plex_db is None or not plex_db.exists():
         return {}, {}
-    uri = plex_db.resolve().as_posix()
-    connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
-    try:
+
+    def _read(connection: sqlite3.Connection) -> tuple[dict[str, set[str]], dict[str, str]]:
         # tag_type 1 = genre in Plex.
         rows = connection.execute(
             """
@@ -2106,11 +2106,12 @@ def _plex_genres_and_ratings(
             # First non-empty rating wins; paths rarely join multiple items.
             ratings.setdefault(key, str(rating).strip())
         return by_path, ratings
-    except sqlite3.Error:
+
+    try:
+        return read_plex(plex_db, _read)
+    except (OSError, sqlite3.Error):
         log.warning("could not read Plex genres/ratings", exc_info=True)
         return {}, {}
-    finally:
-        connection.close()
 
 
 def _weak_key(copy: Copy) -> tuple | None:

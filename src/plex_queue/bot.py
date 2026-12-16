@@ -418,7 +418,7 @@ def build_application(
         args = [part.lower() for part in (context.args or [])]
         if not args:
             await reply(update, "Auditing the library...")
-            await reply(update, await _work(lambda: service.tidy(uid, refresh=True)))
+            await reply(update, await _work(lambda: service.tidy(uid, refresh=True), tidy=True))
             return
         verb = args[0]
         rest = " ".join(context.args[1:]).strip() if context.args and len(context.args) > 1 else ""
@@ -757,8 +757,8 @@ def build_application(
             log.warning("deluge: %s", type(exc).__name__)
             return public_error(exc)
         except OSError as exc:
-            if tidy:
-                log.warning("tidy failed: %s", exc)
+            if tidy or str(exc).startswith("Plex database"):
+                log.warning("plex/tidy failed: %s", exc)
                 return public_error(exc)
             log.warning("search failed: %s", exc)
             return "The search index didn't answer. Try again in a minute."

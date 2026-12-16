@@ -13,6 +13,7 @@ from pathlib import Path
 
 from plex_queue.models import Copy
 from plex_queue.place import cleaned_title, is_sample_or_trailer
+from plex_queue.plexdb import read_plex
 from plex_queue.titles import (
     Request,
     franchise_match,
@@ -107,6 +108,7 @@ class Library:
         copies: list[Copy] = []
         notes: list[str] = []
         known_paths: set[str] = set()
+        plex_skipped = False
         if self.plex_db and self.plex_db.exists():
             try:
                 plex_copies = load_plex(self.plex_db)
@@ -119,6 +121,7 @@ class Library:
                     "using disk files only this pass."
                 )
                 plex_copies = []
+                plex_skipped = True
             copies.extend(plex_copies)
             known_paths.update(_key(copy.path) for copy in plex_copies)
             if plex_copies:
@@ -147,7 +150,9 @@ class Library:
             notes.append("Disk walk skipped; using the Plex index only.")
         self.copies = copies
         self.notes = notes
-        self.loaded = True
+        # A Plex-only warm that skipped the DB must not look loaded: find()
+        # would trust a thin index and re-queue titles already on disk.
+        self.loaded = not (plex_skipped and not include_disk)
         log.info("library ready: %s copies", len(copies))
 
     def find(self, request: Request) -> list[Copy]:
@@ -279,21 +284,7 @@ def _show_from_parent_folders(path: Path) -> str | None:
 
 
 def load_plex(path: Path) -> list[Copy]:
-    uri = path.resolve().as_posix()
-    try:
-        connection = sqlite3.connect(f"file:{uri}?mode=ro&immutable=1", uri=True)
-    except sqlite3.Error as exc:
-        raise OSError(f"Plex database could not be opened: {exc}") from exc
-    try:
-        try:
-            return _load_plex_rows(connection.cursor())
-        except sqlite3.DatabaseError as exc:
-            raise OSError(
-                "Plex database is unreadable (malformed or locked). "
-                "Close Plex and retry, or repair/restore the DB."
-            ) from exc
-    finally:
-        connection.close()
+    return read_plex(path, lambda connection: _load_plex_rows(connection.cursor()))
 
 
 def _load_plex_rows(cursor) -> list[Copy]:
