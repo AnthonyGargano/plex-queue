@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -23,7 +24,19 @@ from plex_queue.place import (
     under_roots,
 )
 from plex_queue.plexdb import read_plex
+from plex_queue import sidecars
 from plex_queue.plexscan import load_sections, section_id
+from plex_queue.sidecars import (
+    MEDIA_EXTENSIONS,
+    carry_subtitles,
+    holds_root,
+    inventory,
+    is_link_or_junction,
+    plan_carry,
+    settle_folder,
+    sibling_video_stems,
+    stem_subtitles,
+)
 from plex_queue.titles import (
     RESOLUTION_NUMBERS,
     Request,
@@ -59,7 +72,8 @@ PRIORITY = {
     "scan": 2,
     "move": 3,
     "rename": 4,
-    "report": 5,
+    "leftover": 5,
+    "report": 6,
 }
 
 BUCKET_ORDER = (
@@ -238,9 +252,17 @@ class Action:
     confidence: str = "plex"  # plex = same metadata item; weak = title heuristic
     keep_height: int | None = None
     source_height: int | None = None
+    # leftover rows: (old video path, current video path) per moved video.
+    pairs: tuple[tuple[str, str], ...] = ()
+    solo: bool = False
 
     def as_row(self) -> dict:
-        return asdict(self)
+        row = asdict(self)
+        if not self.pairs:
+            row.pop("pairs")
+        if not self.solo:
+            row.pop("solo")
+        return row
 
 
 def action_id(*parts: object) -> str:
@@ -453,6 +475,7 @@ def _import_shelf(label, download_name, buckets, library, replace_path) -> str |
             try:
                 library.ensure_fresh(include_disk=False)
             except (OSError, sqlite3.Error):
+                log.warning("tidy._import_shelf: handled (OSError, sqlite3.Error)", exc_info=True)
                 library = None
         if library is not None and getattr(library, "loaded", False):
             found = _shelf_from_library(label, library, buckets)
@@ -480,6 +503,7 @@ def _shelf_from_library(label, library, buckets) -> str | None:
     try:
         copies = library.find_if_loaded(request)
     except (OSError, sqlite3.Error):
+        log.warning("tidy._shelf_from_library: handled (OSError, sqlite3.Error)", exc_info=True)
         return None
     found = []
     for copy in copies:
@@ -619,8 +643,21 @@ def expected_path(copy: Copy, root: Path) -> Path | None:
         if copy.episode:
             return folder / f"{show} S{int(copy.season):02d}E{int(copy.episode):02d}{path.suffix.lower()}"
         return folder / name
-    label = Label("movie", cleaned_title(copy.title) or copy.title or path.stem, copy.year)
-    return root / movie_folder(label) / name
+    return root / _movie_folder_name(copy, path) / name
+
+
+def _movie_folder_name(copy: Copy, path: Path) -> str:
+    """``Title (Year)`` keeping Plex's title (sequel digits, "The Movie", "Vol. 2").
+
+    The request cleaner is only for release-style names; on a clean Plex title
+    it strips words that belong to the title.
+    """
+    raw = (copy.title or "").strip()
+    if copy.kind == "movie" and raw and not _title_looks_like_release(raw):
+        title = raw
+    else:
+        title = cleaned_title(raw) or raw or path.stem
+    return movie_folder(Label("movie", title, copy.year))
 
 
 def _episode_show_name(copy: Copy, path: Path) -> str | None:
@@ -655,7 +692,11 @@ def audit(
     margin: int = 0,
     prior_moves: list[dict] | None = None,
 ) -> tuple[list[Action], list[str]]:
-    """Scan copies and return proposed actions + space summary notes."""
+    """Scan copies and return proposed actions + space summary notes.
+
+    ``prior_moves`` is the done move/rename/trash history: undo-move recovery,
+    clipped-title repair and leftover-folder cleanup all read it.
+    """
     notes: list[str] = []
     actions: list[Action] = []
     upgrade_paths = {path_key(path) for path in (upgrade_paths or set())}
@@ -690,6 +731,8 @@ def audit(
         )
     )
     actions.extend(_layout_actions(copies, buckets))
+    actions.extend(_title_repair_actions(copies, buckets, prior_moves or ()))
+    actions.extend(_leftover_actions(copies, prior_moves or (), roots))
     notes.extend(_space_notes(buckets, free_of))
 
     # Deduplicate by id; prefer lower priority number already sorted later.
@@ -743,7 +786,12 @@ def apply_action(
     if kind == "scan":
         return _apply_scan(row, plex, roots)
     if kind in {"move", "rename"}:
-        return _apply_move(row, roots, plex, library, free_of, margin)
+        return _apply_move(
+            row, roots, plex, library, free_of, margin,
+            trash_dir=trash_dir, recycle=recycle,
+        )
+    if kind == "leftover":
+        return _apply_leftover(row, roots, plex, trash_dir, recycle=recycle)
     if kind == "report":
         return str(row.get("detail") or row.get("title") or "Report only.")
     return f"Unknown tidy action kind: {kind}"
@@ -792,6 +840,7 @@ def format_report(
         "/tidy list moves   /tidy list renames 41-80   /tidy list dupes|weak\n"
         "/tidy apply dupes   /tidy apply weak 20   /tidy orphans   /tidy last\n"
         "/tidy apply renames 50   /tidy apply moves 1-20\n"
+        "/tidy list leftovers   /tidy apply leftovers 50\n"
         "/tidy apply renames 1,5,9   /tidy skip renames all\n"
         "Selectors: 50 | 1-100 | 1:50 | 1,5,987 | s01 | s01:05 | s01e03 | all"
     )
@@ -1561,6 +1610,239 @@ def _layout_actions(
     return actions
 
 
+_YEAR_SUFFIX = re.compile(r"\s*\((?:19|20)\d{2}\)\s*$")
+
+
+def _title_repair_actions(
+    copies: list[Copy],
+    buckets: dict[str, tuple[Path, ...]],
+    prior_moves,
+) -> list[Action]:
+    """Rename movie folders an earlier tidy move named with a clipped title.
+
+    Only folders tidy itself created, holding just this one video, whose name
+    is a word-subset of the Plex title ("Hocus Pocus" for "Hocus Pocus 2").
+    """
+    made_by_tidy = {
+        path_key(Path(str(row.get("dest"))).parent)
+        for row in prior_moves
+        if row.get("status") == "done"
+        and row.get("kind") in {"move", "rename"}
+        and row.get("dest")
+    }
+    if not made_by_tidy:
+        return []
+    actions: list[Action] = []
+    for copy in copies:
+        if copy.kind != "movie" or not copy.title or not copy.year:
+            continue
+        path = Path(copy.path)
+        parent = path.parent
+        if path_key(parent) not in made_by_tidy:
+            continue
+        if _looks_like_extra(copy.path) or _in_trash_tree(copy.path):
+            continue
+        bucket = bucket_of(copy.path, buckets)
+        roots = buckets.get(bucket or "") or ()
+        root = _root_for(path, roots)
+        if root is None or path_key(parent) == path_key(root):
+            continue
+        proper = _movie_folder_name(copy, path)
+        if path_key(parent.name) == path_key(proper):
+            continue
+        if not _clipped_title(parent.name, proper):
+            continue
+        if f"({copy.year})" not in parent.name:
+            continue
+        inv = inventory(parent)
+        if inv.truncated or len(inv.videos) != 1:
+            continue
+        dest = parent.parent / proper / path.name
+        if os.path.lexists(dest.parent):
+            continue
+        actions.append(
+            Action(
+                id=action_id("title-fix", copy.path, dest),
+                kind="rename",
+                priority=PRIORITY["rename"],
+                title=copy.label,
+                detail=(
+                    f"Earlier tidy move clipped the title; rename folder "
+                    f"{parent.name} → {proper}."
+                ),
+                source=copy.path,
+                dest=str(dest),
+                bucket=bucket,
+                status="pending",
+            )
+        )
+    return actions
+
+
+_WORDS = re.compile(r"[a-z0-9]+")
+_EDITION_WORDS = frozenset({
+    "remastered", "extended", "unrated", "uncut", "directors", "cut",
+    "edition", "imax", "repack", "proper", "theatrical",
+})
+_ARTICLE_WORDS = frozenset({"the", "a", "an"})
+
+
+def _clipped_title(current: str, proper: str) -> bool:
+    """True when ``current`` is ``proper`` with real title words missing.
+
+    Punctuation-only differences ("Ace Ventura - Pet Detective") and
+    Plex titles carrying release tags never count.
+    """
+    have = _WORDS.findall(_YEAR_SUFFIX.sub("", current).casefold())
+    want = _WORDS.findall(_YEAR_SUFFIX.sub("", proper).casefold())
+    if not have or not want:
+        return False
+    if any(word in TAGS or word in _EDITION_WORDS for word in want):
+        return False
+    missing = set(want) - set(have)
+    if not missing or not set(have) <= set(want):
+        return False
+    return not missing <= _ARTICLE_WORDS
+
+
+def _leftover_actions(
+    copies: list[Copy],
+    prior_moves,
+    roots,
+) -> list[Action]:
+    """Old folders that tidy moves left holding subtitles and release junk."""
+    done = [
+        row for row in prior_moves
+        if row.get("status") == "done"
+        and row.get("kind") in {"move", "rename", "trash"}
+        and row.get("source")
+    ]
+    if not done:
+        return []
+    next_hop = {
+        path_key(str(row["source"])): str(row["dest"])
+        for row in done
+        if row.get("kind") in {"move", "rename"} and row.get("dest")
+    }
+    by_name: dict[str, list[str]] = {}
+    for copy in copies:
+        by_name.setdefault(Path(copy.path).name.casefold(), []).append(copy.path)
+        if copy.kind == "movie":
+            by_name.setdefault(_LABEL_KEY + copy.label.casefold(), []).append(copy.path)
+    groups: dict[str, list[dict]] = {}
+    for row in done:
+        groups.setdefault(path_key(Path(str(row["source"])).parent), []).append(row)
+    actions: list[Action] = []
+    for rows in groups.values():
+        folder = Path(str(rows[0]["source"])).parent
+        if any(
+            row.get("dest") and path_key(Path(str(row["dest"])).parent) == path_key(folder)
+            for row in rows
+        ):
+            continue
+        if not os.path.lexists(folder) or is_link_or_junction(folder):
+            continue
+        if holds_root(folder, roots) or not under_roots(folder, roots) or _in_trash_tree(folder):
+            continue
+        inv = inventory(folder, stop_at_video=True)
+        if inv.truncated or inv.videos:
+            continue
+        inv = inventory(folder)
+        pairs: list[tuple[str, str]] = []
+        for row in rows:
+            if row.get("kind") == "trash":
+                continue
+            current = _current_location(row, next_hop, by_name)
+            if current is not None:
+                pairs.append((str(row["source"]), current))
+        solo = len(rows) == 1 and bool(pairs)
+        siblings = [Path(str(row["source"])).stem for row in rows]
+        remaining = list(inv.subtitles)
+        carry = 0
+        for old_video, current in pairs:
+            moves, _dupes, remaining = plan_carry(
+                Path(old_video), Path(current), remaining,
+                solo=solo, other_stems=siblings, check_bytes=False,
+            )
+            carry += len(moves)
+        label = folder.name
+        too_big = inv.junk_bytes > sidecars.MAX_JUNK_TOTAL_BYTES
+        if inv.unknown or remaining or too_big:
+            why = []
+            if too_big:
+                why.append(f"{inv.junk_bytes // 1_000_000} MB of extras is too much to treat as junk")
+            if inv.unknown:
+                kinds = sorted({path.suffix.lower() or path.name for path in inv.unknown})
+                why.append(f"{len(inv.unknown)} unrecognised file(s) ({', '.join(kinds[:5])})")
+            if remaining:
+                why.append(f"{len(remaining)} subtitle(s) with no video to follow")
+            actions.append(
+                Action(
+                    id=action_id("leftover-blocked", folder),
+                    kind="report",
+                    priority=PRIORITY["report"],
+                    title=label,
+                    detail="Old folder from a tidy move kept: " + "; ".join(why) + ".",
+                    source=str(folder),
+                    status="blocked",
+                )
+            )
+            continue
+        junk_kinds = sorted({path.suffix.lower() or path.name for path in inv.junk})
+        bits = []
+        if carry:
+            dest_dirs = sorted({str(Path(current).parent) for _old, current in pairs})
+            bits.append(f"move {carry} subtitle(s) to {dest_dirs[0]}" + (
+                f" (+{len(dest_dirs) - 1} more)" if len(dest_dirs) > 1 else ""
+            ))
+        if inv.junk:
+            bits.append(f"recycle {len(inv.junk)} junk file(s) ({', '.join(junk_kinds[:6])})")
+        if not bits:
+            bits.append("remove the empty folder")
+        actions.append(
+            Action(
+                id=action_id("leftover", folder),
+                kind="leftover",
+                priority=PRIORITY["leftover"],
+                title=label,
+                detail="Old folder left by a tidy move: " + "; ".join(bits) + ".",
+                source=str(folder),
+                dest=str(Path(pairs[0][1]).parent) if pairs else None,
+                status="pending",
+                pairs=tuple(pairs),
+                solo=solo,
+            )
+        )
+    return actions
+
+
+_LABEL_KEY = "\0label:"
+
+
+def _current_location(row: dict, next_hop: dict[str, str], by_name: dict[str, list[str]]) -> str | None:
+    """Where a moved video lives now: follow later tidy moves, then a unique filename."""
+    dest = str(row.get("dest") or "")
+    seen: set[str] = set()
+    while dest and not os.path.lexists(dest) and path_key(dest) in next_hop:
+        if path_key(dest) in seen:
+            break
+        seen.add(path_key(dest))
+        dest = next_hop[path_key(dest)]
+    if dest and os.path.isfile(dest):
+        return dest
+    keys = [
+        Path(str(row.get("dest") or "")).name.casefold(),
+        Path(str(row["source"])).name.casefold(),
+    ]
+    if row.get("title"):
+        keys.append(_LABEL_KEY + str(row["title"]).casefold())
+    for key in keys:
+        matches = by_name.get(key) or []
+        if len(matches) == 1 and os.path.isfile(matches[0]):
+            return matches[0]
+    return None
+
+
 def _gentle_movie_layout_dest(copy: Copy, root: Path) -> Path | None:
     """Return a cleaned movie path only when the parent folder has release junk.
 
@@ -1576,6 +1858,7 @@ def _gentle_movie_layout_dest(copy: Copy, root: Path) -> Path | None:
     try:
         under_root = parent == root or root in parent.parents
     except (OSError, ValueError):
+        log.debug("tidy._gentle_movie_layout_dest: handled (OSError, ValueError)", exc_info=True)
         under_root = False
     if not under_root:
         return None
@@ -1614,6 +1897,7 @@ def _gentle_movie_layout_dest(copy: Copy, root: Path) -> Path | None:
         if base != root and root not in base.parents:
             return None
     except (OSError, ValueError):
+        log.debug("tidy._gentle_movie_layout_dest: handled (OSError, ValueError)", exc_info=True)
         return None
     # Avoid Title (Year)/Title (Year)/file when junk sat under an already-clean folder.
     if path_key(base.name) == path_key(clean_folder):
@@ -1723,6 +2007,7 @@ def _space_notes(buckets: dict[str, tuple[Path, ...]], free_of) -> list[str]:
                     continue
                 free = _free(Path(root))
             except OSError:
+                log.debug("tidy._space_notes: handled OSError", exc_info=True)
                 lines.append(f"  {root}: not connected")
                 continue
             lines.append(f"  {root}: {gb(free)} free  [{name}]")
@@ -1808,7 +2093,12 @@ def _apply_scan(row, plex, roots) -> str:
     raise OSError(detail)
 
 
-def _apply_move(row, roots, plex, library, free_of, margin) -> str:
+def _apply_move(
+    row, roots, plex, library, free_of, margin,
+    *,
+    trash_dir: Path | None = None,
+    recycle: bool | None = None,
+) -> str:
     source = Path(str(row.get("source") or ""))
     dest = Path(str(row.get("dest") or ""))
     _assert_safe_library_file(source, roots)
@@ -1828,11 +2118,14 @@ def _apply_move(row, roots, plex, library, free_of, margin) -> str:
     try:
         same_drive = source.resolve().anchor == dest.resolve().anchor
     except OSError:
+        log.debug("tidy._apply_move: handled OSError", exc_info=True)
         same_drive = False
     if not same_drive:
         free = int(free_of(owning))
         if free < needed + margin:
             raise OSError("Not enough free space on the destination drive.")
+    old_dir = source.parent
+    subtitles, solo, siblings = _subtitles_before_move(source, roots)
     dest.parent.mkdir(parents=True, exist_ok=True)
     _assert_safe_library_file(source, roots)
     if not under_roots(dest, roots):
@@ -1845,7 +2138,13 @@ def _apply_move(row, roots, plex, library, free_of, margin) -> str:
         raise
     if not under_roots(dest, roots):
         raise OSError("Move escaped the library roots.")
-    _prune_empty_parents(source.parent, roots)
+    # The video is already in place; sidecar trouble only adds notes.
+    side_notes = _carry_and_settle(
+        source, dest, subtitles, roots, trash_dir,
+        solo=solo, recycle=recycle, siblings=siblings,
+    )
+    if path_key(old_dir) != path_key(dest.parent):
+        _prune_empty_parents(old_dir, roots)
     if library is not None:
         # Update the in-memory index before Plex scan so a SQLite blip cannot
         # leave the move unmarked after the file is already relocated.
@@ -1857,11 +2156,137 @@ def _apply_move(row, roots, plex, library, free_of, margin) -> str:
             notes, _refreshed = plex.refresh_dirs(parents)
         except OSError as exc:
             # Keep the move; Plex can catch up on the next scan.
+            log.warning("tidy._apply_move: handled OSError", exc_info=True)
             notes = [f"Moved, but Plex scan failed: {exc}"]
     message = f"Moved:\n{source}\n→ {dest}"
+    if side_notes:
+        message += "\n" + "\n".join(side_notes)
     if notes:
         message += "\n" + "\n".join(notes)
     return message
+
+
+def _subtitles_before_move(source: Path, roots) -> tuple[list[Path], bool, list[str]]:
+    """Subtitles near ``source``, whether it is the folder's only video, sibling stems."""
+    folder = source.parent
+    if holds_root(folder, roots) or is_link_or_junction(folder):
+        return stem_subtitles(folder, source.stem), False, sibling_video_stems(folder, source)
+    inv = inventory(folder)
+    if inv.truncated:
+        return stem_subtitles(folder, source.stem), False, sibling_video_stems(folder, source)
+    others = [video.stem for video in inv.videos if path_key(video) != path_key(source)]
+    solo = not others and any(path_key(video) == path_key(source) for video in inv.videos)
+    return inv.subtitles, solo, others
+
+
+def _carry_and_settle(
+    source: Path,
+    dest: Path,
+    subtitles: list[Path],
+    roots,
+    trash_dir: Path | None,
+    *,
+    solo: bool,
+    recycle: bool | None,
+    siblings=(),
+) -> list[str]:
+    notes: list[str] = []
+    try:
+        carried = carry_subtitles(
+            source, dest, subtitles, roots, solo=solo, other_stems=siblings,
+        )
+    except OSError as exc:
+        log.warning("tidy._carry_and_settle: subtitle carry failed", exc_info=True)
+        return [f"Subtitles not moved: {exc}"]
+    if carried.moved:
+        notes.append(f"Moved {len(carried.moved)} subtitle file(s) with it.")
+    if carried.failed:
+        notes.append("Subtitle problems: " + "; ".join(carried.failed[:5]))
+    if path_key(source.parent) == path_key(dest.parent):
+        return notes
+    notes.extend(
+        settle_folder(
+            source.parent, roots, trash_dir,
+            recycle=recycle,
+            accounted={path_key(path) for path in carried.duplicates},
+        )
+    )
+    return notes
+
+
+def _apply_leftover(row, roots, plex, trash_dir: Path | None, *, recycle: bool | None) -> str:
+    """Carry stranded subtitles to their video, then recycle a junk-only old folder."""
+    folder = Path(str(row.get("source") or ""))
+    if not str(row.get("source") or "") or not os.path.lexists(folder):
+        return f"Old folder is already gone: {folder}"
+    if holds_root(folder, roots) or not under_roots(folder, roots) or _in_trash_tree(folder):
+        raise OSError("Refusing to clean a library root or a folder outside the roots.")
+    if is_link_or_junction(folder):
+        raise OSError("Refusing to clean a linked folder.")
+    inv = inventory(folder)
+    if inv.truncated:
+        raise OSError("Old folder has too many files to check safely.")
+    if inv.videos:
+        raise OSError("Old folder has video in it again; left alone.")
+    remaining = list(inv.subtitles)
+    moved: list[tuple[Path, Path]] = []
+    duplicates: set[str] = set()
+    problems: list[str] = []
+    solo = bool(row.get("solo"))
+    siblings = [
+        Path(str(pair[0])).stem
+        for pair in row.get("pairs") or []
+        if isinstance(pair, (list, tuple)) and pair
+    ]
+    for pair in row.get("pairs") or []:
+        try:
+            old_video, current = Path(str(pair[0])), Path(str(pair[1]))
+        except (IndexError, TypeError):
+            log.debug("tidy._apply_leftover: handled malformed pair", exc_info=True)
+            continue
+        if path_key(old_video.parent) != path_key(folder):
+            problems.append(f"skipped pair outside this folder: {old_video.name}")
+            continue
+        try:
+            _assert_safe_library_file(current, roots, label="Moved video")
+        except OSError as exc:
+            log.debug("tidy._apply_leftover: handled OSError", exc_info=True)
+            problems.append(f"{current.name}: {exc}")
+            continue
+        if current.suffix.lower() not in MEDIA_EXTENSIONS:
+            problems.append(f"{current.name}: not a video")
+            continue
+        result = carry_subtitles(
+            old_video, current, remaining, roots,
+            solo=solo, other_stems=siblings,
+        )
+        moved.extend(result.moved)
+        duplicates.update(path_key(path) for path in result.duplicates)
+        problems.extend(result.failed)
+        remaining = result.left
+    settle = settle_folder(folder, roots, trash_dir, recycle=recycle, accounted=duplicates)
+    lines = [f"Old folder: {folder}"]
+    if moved:
+        dest_dirs = sorted({str(dest.parent) for _source, dest in moved})
+        lines.append(f"Moved {len(moved)} subtitle file(s) to {', '.join(dest_dirs)}")
+    if duplicates:
+        lines.append(f"{len(duplicates)} subtitle(s) were identical copies; recycled with the folder.")
+    lines.extend(settle)
+    if problems:
+        lines.append("Problems: " + "; ".join(problems[:5]))
+    if moved and plex is not None:
+        try:
+            scan_notes, _refreshed = plex.refresh_dirs(
+                sorted({dest.parent for _source, dest in moved}, key=str)
+            )
+            lines.extend(scan_notes)
+        except OSError as exc:
+            log.warning("tidy._apply_leftover: Plex scan failed", exc_info=True)
+            lines.append(f"Plex scan failed: {exc}")
+    if os.path.lexists(folder):
+        # Not sticky-done: a later audit re-proposes it once the blocker is gone.
+        raise OSError(" ".join(lines[1:]) or "Old folder could not be cleaned.")
+    return "\n".join(lines)
 
 
 def _cleanup_partial_dest(source: Path, dest: Path) -> None:
@@ -1873,6 +2298,7 @@ def _cleanup_partial_dest(source: Path, dest: Path) -> None:
             return
         dest.unlink(missing_ok=True)
     except OSError:
+        log.warning("tidy._cleanup_partial_dest: handled OSError", exc_info=True)
         pass
 
 
@@ -1893,6 +2319,7 @@ def _row_height(value) -> int | None:
     try:
         height = int(value)
     except (TypeError, ValueError):
+        log.debug("tidy._row_height: handled (TypeError, ValueError)", exc_info=True)
         return None
     return height if height > 0 else None
 
@@ -1901,6 +2328,7 @@ def _regular_library_file(path: str | Path) -> bool:
     try:
         info = Path(path).lstat()
     except OSError:
+        log.debug("tidy._regular_library_file: handled OSError", exc_info=True)
         return False
     return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
 
@@ -1999,13 +2427,16 @@ def _prune_empty_parents(start: Path, roots) -> None:
             next(current.iterdir())
             return
         except StopIteration:
+            log.debug("tidy._prune_empty_parents: handled StopIteration", exc_info=True)
             pass
         except OSError:
+            log.debug("tidy._prune_empty_parents: handled OSError", exc_info=True)
             return
         parent = current.parent
         try:
             current.rmdir()
         except OSError:
+            log.debug("tidy._prune_empty_parents: handled OSError", exc_info=True)
             return
         current = parent
 
@@ -2141,6 +2572,7 @@ def _bucket_rank(path: str | Path, buckets: dict[str, tuple[Path, ...]]) -> int:
     try:
         return BUCKET_ORDER.index(name)
     except ValueError:
+        log.debug("tidy._bucket_rank: handled ValueError", exc_info=True)
         return 99
 
 
@@ -2148,6 +2580,7 @@ def _file_size(path: str | Path) -> int:
     try:
         return int(Path(path).stat().st_size)
     except OSError:
+        log.debug("tidy._file_size: handled OSError", exc_info=True)
         return 0
 
 

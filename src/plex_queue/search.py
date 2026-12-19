@@ -214,6 +214,7 @@ def _pinned_public_ip(host: str, port: int, *, label: str = "https") -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        log.debug("search._pinned_public_ip: handled ValueError", exc_info=True)
         ip = None
     if ip is not None:
         _reject_special(ip, host, label=label)
@@ -227,6 +228,7 @@ def _pinned_public_ip(host: str, port: int, *, label: str = "https") -> str:
         try:
             candidate = ipaddress.ip_address(address)
         except ValueError:
+            log.debug("search._pinned_public_ip: handled ValueError", exc_info=True)
             continue
         _reject_special(candidate, f"{host} -> {address}", label=label)
         return address

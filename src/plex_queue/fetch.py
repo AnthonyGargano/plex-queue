@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
@@ -9,6 +10,8 @@ from pathlib import Path
 
 from plex_queue.sshutil import ssh_options
 from plex_queue.vm import GuestAddress
+
+log = logging.getLogger(__name__)
 
 
 class TransferError(RuntimeError):
@@ -147,7 +150,7 @@ class SshFetch:
                 try:
                     handle.close()
                 except OSError:
-                    pass
+                    log.debug("fetch.SshFetch.fetch: handled OSError", exc_info=True)
             partial.unlink(missing_ok=True)
             raise
 
@@ -157,6 +160,7 @@ def _prepare_partial(partial: Path) -> None:
     try:
         info = partial.lstat()
     except FileNotFoundError:
+        log.debug("fetch._prepare_partial: handled FileNotFoundError", exc_info=True)
         return
     if stat.S_ISLNK(info.st_mode):
         raise TransferError("Refusing to write through a .part symlink.")

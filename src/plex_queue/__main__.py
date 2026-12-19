@@ -65,8 +65,16 @@ def main(argv: list[str] | None = None) -> None:
             "then restart the bot."
         )
     from plex_queue import __version__
+    from plex_queue.logsetup import (
+        install_excepthooks,
+        secret_values,
+        setup_file_logging,
+    )
     from plex_queue.otel_setup import setup_otel, shutdown_otel
 
+    # Windowless task: keep handled errors and tracebacks in data/plex-queue.log.
+    setup_file_logging(config.data_dir, secret_values(config))
+    install_excepthooks()
     address = GuestAddress(config.ssh_host)
     _boot(config, address)
     _pin_host(config)
@@ -244,7 +252,7 @@ def tidy_cli(config, argv: list[str] | None = None) -> None:
     if verb in {"list", "ls", "show"}:
         print(service.tidy_list(rest, owner))
         return
-    if verb in {"moves", "renames", "dupes", "weak"}:
+    if verb in {"moves", "renames", "dupes", "weak", "leftovers"}:
         needle = " ".join(part for part in [verb, rest] if part).strip()
         print(service.tidy_list(needle, owner))
         return
@@ -256,7 +264,7 @@ def tidy_cli(config, argv: list[str] | None = None) -> None:
         return
     raise SystemExit(
         "Usage: python -m plex_queue tidy\n"
-        "       python -m plex_queue tidy list moves|renames|dupes|weak|orphans\n"
+        "       python -m plex_queue tidy list moves|renames|dupes|weak|orphans|leftovers\n"
         "       python -m plex_queue tidy apply <id|dupes|weak|orphans|…>\n"
         "       python -m plex_queue tidy last\n"
         "       python -m plex_queue tidy skip <id>"

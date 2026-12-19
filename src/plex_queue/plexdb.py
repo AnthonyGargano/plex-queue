@@ -8,6 +8,7 @@ connection, waits on locks, and retries short live-write failures.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from collections.abc import Callable
@@ -16,6 +17,8 @@ from typing import TypeVar
 from urllib.parse import quote
 
 T = TypeVar("T")
+
+log = logging.getLogger(__name__)
 
 _BUSY_MS = 2000
 _ATTEMPTS = 3
@@ -34,10 +37,16 @@ def read_plex(path: Path, reader: Callable[[sqlite3.Connection], T]) -> T:
             last = exc
             if attempt + 1 >= _ATTEMPTS or not _transient(exc):
                 break
+            log.debug(
+                "plex db read attempt %d/%d failed (%s); retrying",
+                attempt + 1, _ATTEMPTS, exc,
+            )
             time.sleep(_DELAYS[min(attempt, len(_DELAYS) - 1)])
         finally:
             if connection is not None:
                 connection.close()
+    # The user-facing OSError is deliberately generic; keep the real sqlite error.
+    log.warning("plex db read failed: %s", last, exc_info=last)
     raise _as_oserror(last) from last
 
 

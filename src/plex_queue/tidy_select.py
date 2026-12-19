@@ -14,6 +14,8 @@ KIND_WORDS = {
     "rename": "rename",
     "moves": "move",
     "move": "move",
+    "leftovers": "leftover",
+    "leftover": "leftover",
 }
 
 _SEASON = re.compile(

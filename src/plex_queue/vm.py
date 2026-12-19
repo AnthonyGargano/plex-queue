@@ -95,6 +95,7 @@ def guest_reachable(host: str, port: int = 22, timeout: float = 1.0) -> bool:
         with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
+        log.debug("vm.guest_reachable: handled OSError", exc_info=True)
         return False
 
 
@@ -103,6 +104,7 @@ def usable_guest_ipv4(value: str) -> bool:
     try:
         ip = ipaddress.ip_address((value or "").strip())
     except ValueError:
+        log.debug("vm.usable_guest_ipv4: handled ValueError", exc_info=True)
         return False
     if not isinstance(ip, ipaddress.IPv4Address):
         return False

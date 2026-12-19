@@ -187,6 +187,7 @@ class Deluge:
             try:
                 self._process.wait(timeout=3)
             except subprocess.TimeoutExpired:
+                log.debug("deluge_remote.Deluge._ensure_tunnel: handled subprocess.TimeoutExpired", exc_info=True)
                 self._process.kill()
         key = self.config.ssh_key
         if not key.exists():
@@ -246,6 +247,7 @@ def _port_open(port: int) -> bool:
         with socket.create_connection(("127.0.0.1", port), timeout=0.3):
             return True
     except OSError:
+        log.debug("deluge_remote._port_open: handled OSError", exc_info=True)
         return False
 
 

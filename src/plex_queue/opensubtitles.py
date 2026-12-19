@@ -117,6 +117,7 @@ class OpenSubtitlesClient:
             try:
                 file_id = int(files[0].get("file_id"))
             except (TypeError, ValueError, AttributeError):
+                log.debug("opensubtitles.OpenSubtitlesClient.search: handled (TypeError, ValueError, AttributeError)", exc_info=True)
                 continue
             lang = str(attrs.get("language") or "").strip().lower()
             hits.append(
@@ -146,6 +147,7 @@ class OpenSubtitlesClient:
             try:
                 self.remaining_downloads = int(remaining)
             except (TypeError, ValueError):
+                log.debug("opensubtitles.OpenSubtitlesClient.download: handled (TypeError, ValueError)", exc_info=True)
                 pass
         if not link:
             raise OpenSubtitlesError("OpenSubtitles download returned no link.")
@@ -257,6 +259,7 @@ def movie_hash(path: Path) -> str | None:
     try:
         size = path.stat().st_size
     except OSError:
+        log.warning("opensubtitles.movie_hash: handled OSError", exc_info=True)
         return None
     if size < 65536:
         return None
@@ -266,6 +269,7 @@ def movie_hash(path: Path) -> str | None:
             handle.seek(max(0, size - 65536))
             tail = handle.read(65536)
     except OSError:
+        log.warning("opensubtitles.movie_hash: handled OSError", exc_info=True)
         return None
     if len(head) < 65536 or len(tail) < 65536:
         return None
@@ -405,6 +409,7 @@ def _pinned_public_ip(host: str, port: int) -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        log.debug("opensubtitles._pinned_public_ip: handled ValueError", exc_info=True)
         ip = None
     if ip is not None:
         _reject_special(ip, host)
@@ -418,6 +423,7 @@ def _pinned_public_ip(host: str, port: int) -> str:
         try:
             candidate = ipaddress.ip_address(address)
         except ValueError:
+            log.debug("opensubtitles._pinned_public_ip: handled ValueError", exc_info=True)
             continue
         _reject_special(candidate, f"{host} -> {address}")
         return address

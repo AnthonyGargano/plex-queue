@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import urllib.error
 import urllib.parse
 from dataclasses import dataclass
 
 from plex_queue.cache import TtlCache
 from plex_queue.search import https_get_json_pinned
+
+log = logging.getLogger(__name__)
 
 SUGGEST_HOST = "v3.sg.media-imdb.com"
 SUGGEST = f"https://{SUGGEST_HOST}/suggestion/x/"
@@ -108,6 +111,7 @@ def known_collection(name: str, lookup, timeout: int = 20) -> list[Identity]:
         try:
             identity = lookup(imdb_id, timeout=timeout)
         except TypeError:
+            log.debug("imdb.known_collection: handled TypeError", exc_info=True)
             identity = lookup(imdb_id)
         if identity is None or identity.kind != "movie":
             continue
@@ -167,6 +171,7 @@ def suggest_identities(
         try:
             rows = suggest_rows(" ".join(tokens), timeout=timeout)
         except (OSError, urllib.error.URLError, TimeoutError):
+            log.warning("imdb.suggest_identities: handled (OSError, urllib.error.URLError, TimeoutError)", exc_info=True)
             return []
     scored: list[tuple[tuple, Identity]] = []
     seen: set[str] = set()
@@ -235,6 +240,7 @@ def infer_kind(text: str, timeout: int = 20, rows: list[dict] | None = None) -> 
         try:
             rows = suggest_rows(" ".join(tokens), timeout=timeout)
         except (OSError, urllib.error.URLError, TimeoutError):
+            log.warning("imdb.infer_kind: handled (OSError, urllib.error.URLError, TimeoutError)", exc_info=True)
             return None
     # Prefer kinds from exact title matches when any exist (same as before).
     matches: list[tuple[bool, str]] = []

@@ -175,6 +175,7 @@ class Importer:
                     try:
                         self.deluge.remove_hash(info_hash)
                     except Exception as exc:
+                        log.warning("importer.Importer._cycle_body: handled Exception", exc_info=True)
                         note = self._once(
                             info_hash,
                             "copied",
@@ -219,6 +220,7 @@ class Importer:
                 try:
                     refreshed_roots.add(path.resolve())
                 except OSError:
+                    log.debug("importer.Importer._cycle_body: handled OSError", exc_info=True)
                     continue
             for info_hash, state in self.ledger.states().items():
                 dests = _ledger_dests(state)
@@ -227,6 +229,7 @@ class Importer:
                 try:
                     resolved = [Path(path).resolve() for path in dests]
                 except OSError:
+                    log.debug("importer.Importer._cycle_body: handled OSError", exc_info=True)
                     continue
                 # Mixed packs store every shelf; only mark scanned when all refreshed.
                 if resolved and all(path in refreshed_roots for path in resolved):
@@ -447,6 +450,7 @@ class Importer:
                 scan_folders.append(Path(dest))
         except (TransferError, OSError) as exc:
             # Scan whatever already landed so a mid-pack failure is not invisible to Plex.
+            log.warning("importer.Importer._one: handled (TransferError, OSError)", exc_info=True)
             return self._once(
                 download.hash, "failed",
                 f"Could not copy {label.title}: {public_error(exc)}",
@@ -493,6 +497,7 @@ class Importer:
         try:
             self.deluge.remove_hash(download.hash)
         except Exception as exc:
+            log.warning("importer.Importer._one: handled Exception", exc_info=True)
             text = "\n".join(moved_lines)
             text = f"{text}\nCopied, and it's still on the VM: {public_error(exc)}"
             if upgrade_note:
@@ -536,6 +541,7 @@ class Importer:
         try:
             self.deluge.remove_hash(download.hash)
         except Exception as exc:
+            log.warning("importer.Importer._retire_imported: handled Exception", exc_info=True)
             return self._once(
                 download.hash,
                 "imported",
@@ -867,6 +873,7 @@ class Importer:
         try:
             plex_parts_by_item(Path(self.plex_db))
         except (OSError, sqlite3.Error):
+            log.warning("importer.Importer._clear_plex_busy_if_readable: handled (OSError, sqlite3.Error)", exc_info=True)
             return
         self._clear_plex_busy(_PLEX_BUSY_UPGRADES)
         self._clear_plex_busy(_PLEX_BUSY_INDEX)
@@ -1033,6 +1040,7 @@ def _refuse_planted_path(path: Path) -> None:
     try:
         info = path.lstat()
     except OSError:
+        log.debug("importer._refuse_planted_path: handled OSError", exc_info=True)
         return
     if stat.S_ISLNK(info.st_mode):
         raise TransferError(f"Refusing to write through a symlink at {path.name}.")
@@ -1046,6 +1054,7 @@ def _regular_size(path: Path) -> int | None:
     try:
         info = path.lstat()
     except OSError:
+        log.debug("importer._regular_size: handled OSError", exc_info=True)
         return None
     if stat.S_ISLNK(info.st_mode):
         raise TransferError(f"Refusing to write through a symlink at {path.name}.")
@@ -1145,6 +1154,7 @@ def _videos_under(
         try:
             size = path.stat().st_size
         except OSError:
+            log.debug("importer._videos_under.keep: handled OSError", exc_info=True)
             size = 0
         found.append((size, str(path)))
 

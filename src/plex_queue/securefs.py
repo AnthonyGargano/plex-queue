@@ -83,5 +83,6 @@ def is_world_readable(path: Path) -> bool:
     try:
         mode = path.stat().st_mode
     except OSError:
+        log.debug("securefs.is_world_readable: handled OSError", exc_info=True)
         return False
     return bool(mode & (stat.S_IROTH | stat.S_IWOTH | stat.S_IXOTH))

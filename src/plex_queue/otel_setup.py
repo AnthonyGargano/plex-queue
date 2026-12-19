@@ -182,11 +182,13 @@ def setup_otel(
             try:
                 handler.close()
             except Exception:
+                log.debug("otel_setup.setup_otel: handled Exception", exc_info=True)
                 pass
         for provider in created:
             try:
                 provider.shutdown()
             except Exception:
+                log.debug("otel_setup.setup_otel: handled Exception", exc_info=True)
                 pass
         _active = False
         _tracer = None
@@ -210,6 +212,7 @@ def shutdown_otel() -> None:
         try:
             _log_handler.close()
         except Exception:
+            log.debug("otel_setup.shutdown_otel: handled Exception", exc_info=True)
             pass
         _log_handler = None
 
@@ -273,6 +276,7 @@ def _assert_localhost_loopback() -> None:
         try:
             ip = ipaddress.ip_address(address)
         except ValueError:
+            log.debug("otel_setup._assert_localhost_loopback: handled ValueError", exc_info=True)
             continue
         seen_ip = True
         if not ip.is_loopback:

@@ -218,6 +218,7 @@ def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
                 item.hash.lower(): item for item in deluge.list_torrents()
             }.get(digest)
         except Exception:
+            log.warning("boost.clear_boost_siblings: handled Exception", exc_info=True)
             fresh = torrent
         if fresh is None:
             ledger.clear_boost_links(digest)
@@ -256,6 +257,7 @@ def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
         try:
             live = {item.hash.lower(): item for item in deluge.list_torrents()}
         except Exception:
+            log.warning("boost.clear_boost_siblings: handled Exception", exc_info=True)
             live = torrents
         for digest in remaining:
             peer = live.get(digest)

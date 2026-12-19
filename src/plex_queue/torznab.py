@@ -82,6 +82,7 @@ def normalize_info_hash(value: str) -> str | None:
         try:
             raw = base64.b32decode(text.upper())
         except Exception:
+            log.warning("torznab.normalize_info_hash: handled Exception", exc_info=True)
             return None
         if len(raw) == 20:
             return raw.hex()
@@ -150,6 +151,7 @@ def _int(value) -> int:
     try:
         return int(float(str(value or "0").strip() or "0"))
     except (TypeError, ValueError):
+        log.debug("torznab._int: handled (TypeError, ValueError)", exc_info=True)
         return 0
 
 

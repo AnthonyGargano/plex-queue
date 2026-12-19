@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import urllib.parse
@@ -11,6 +12,8 @@ from pathlib import Path
 
 from plex_queue.errors import public_error
 from plex_queue.plexdb import read_plex
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,7 @@ def read_plex_token() -> str:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Plex, Inc.\Plex Media Server") as key:
             value, _kind = winreg.QueryValueEx(key, "PlexOnlineToken")
     except OSError:
+        log.debug("plexscan.read_plex_token: handled OSError", exc_info=True)
         return ""
     return str(value or "")
 
@@ -55,12 +59,14 @@ def section_id(sections: list[tuple[int, Path]], directory: Path) -> int | None:
     try:
         target = str(Path(directory).resolve()).lower().rstrip("\\/")
     except OSError:
+        log.debug("plexscan.section_id: handled OSError", exc_info=True)
         target = str(directory).lower().rstrip("\\/")
     best: tuple[int, int] | None = None
     for sid, root in sections:
         try:
             folder = str(Path(root).resolve()).lower().rstrip("\\/")
         except OSError:
+            log.debug("plexscan.section_id: handled OSError", exc_info=True)
             folder = str(root).lower().rstrip("\\/")
         if target == folder or target.startswith(folder + "\\") or target.startswith(folder + "/"):
             if best is None or len(folder) > best[1]:
@@ -94,12 +100,14 @@ def parse_activities(payload: bytes | str) -> list[PlexActivity]:
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
+            log.debug("plexscan.parse_activities: handled json.JSONDecodeError", exc_info=True)
             data = None
         if data is not None:
             return _activities_from_json(data)
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
+        log.debug("plexscan.parse_activities: handled ET.ParseError", exc_info=True)
         return []
     return _activities_from_xml(root)
 
@@ -129,10 +137,12 @@ def _activities_from_json(data: object) -> list[PlexActivity]:
         try:
             section_id = int(section) if section is not None else None
         except (TypeError, ValueError):
+            log.debug("plexscan._activities_from_json: handled (TypeError, ValueError)", exc_info=True)
             section_id = None
         try:
             progress = int(row.get("progress") or 0)
         except (TypeError, ValueError):
+            log.debug("plexscan._activities_from_json: handled (TypeError, ValueError)", exc_info=True)
             progress = 0
         out.append(
             PlexActivity(
@@ -158,10 +168,12 @@ def _activities_from_xml(root: ET.Element) -> list[PlexActivity]:
             try:
                 section_id = int(raw) if raw is not None else None
             except (TypeError, ValueError):
+                log.debug("plexscan._activities_from_xml: handled (TypeError, ValueError)", exc_info=True)
                 section_id = None
         try:
             progress = int(node.attrib.get("progress") or 0)
         except (TypeError, ValueError):
+            log.debug("plexscan._activities_from_xml: handled (TypeError, ValueError)", exc_info=True)
             progress = 0
         out.append(
             PlexActivity(
@@ -240,6 +252,7 @@ class PlexScan:
         try:
             sections = load_sections(self.db) if self.db else []
         except (OSError, sqlite3.Error) as exc:
+            log.warning("plexscan.PlexScan._token_and_sections: handled (OSError, sqlite3.Error)", exc_info=True)
             return None, [], [f"Plex DB could not be read: {public_error(exc)}"]
         return token, sections, []
 
@@ -271,6 +284,7 @@ class PlexScan:
             try:
                 refresh_section(self.base, sid, directory, token, self.urlopen)
             except Exception as exc:
+                log.warning("plexscan.PlexScan.refresh_dirs: handled Exception", exc_info=True)
                 notes.append(
                     f"Files are in {directory}. Plex scan failed: {public_error(exc)}"
                 )
@@ -298,6 +312,7 @@ class PlexScan:
                 cancel_all_refreshes(self.base, token, self.urlopen)
                 notes.append("Stopped any in-progress Plex library scans.")
             except Exception as exc:
+                log.warning("plexscan.PlexScan.refresh_all: handled Exception", exc_info=True)
                 notes.append(
                     f"Could not stop in-progress Plex scans: {public_error(exc)} "
                     "(continuing with a fresh refresh anyway)."
@@ -314,6 +329,7 @@ class PlexScan:
             try:
                 refresh_section(self.base, sid, None, token, self.urlopen)
             except Exception as exc:
+                log.warning("plexscan.PlexScan.refresh_all: handled Exception", exc_info=True)
                 notes.append(f"Plex refresh failed for section {sid} ({label}): {public_error(exc)}")
                 continue
             notes.append(f"Asked Plex to refresh section {sid} ({label}).")
@@ -332,8 +348,10 @@ class PlexScan:
         try:
             body = _plex_request(url, token, self.urlopen, method="GET")
         except Exception:
+            log.warning("plexscan.PlexScan.list_activities: handled Exception", exc_info=True)
             return None
         try:
             return parse_activities(body)
         except Exception:
+            log.warning("plexscan.PlexScan.list_activities: handled Exception", exc_info=True)
             return None

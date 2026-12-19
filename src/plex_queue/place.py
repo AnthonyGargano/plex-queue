@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,8 @@ from plex_queue.titles import (
     title_before_season,
     unwrap_user_cue_brackets,
 )
+
+log = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".m2ts"}
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt"}
@@ -309,6 +312,7 @@ def confined(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
     except (OSError, ValueError):
+        log.debug("place.confined: handled (OSError, ValueError)", exc_info=True)
         return False
     return True
 
@@ -352,6 +356,7 @@ def survey(roots, needed: int, margin: int, free_of) -> SpaceReport:
                 continue
             free = int(free_of(path))
         except OSError:
+            log.debug("place.survey: handled OSError", exc_info=True)
             lines.append(f"{path}: not connected")
             continue
         lines.append(f"{path}: {gb(free)} free")

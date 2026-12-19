@@ -31,6 +31,7 @@ def read_signed_json(path: Path, secret: str, *, label: str) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8")) or {}
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        log.warning("signed_state.read_signed_json: handled (OSError, UnicodeError, json.JSONDecodeError)", exc_info=True)
         _quarantine(path, f"{label} unreadable ({exc})")
         return {}
     if not isinstance(raw, dict):
@@ -75,4 +76,5 @@ def _quarantine(path: Path, reason: str) -> None:
     try:
         path.replace(bad)
     except OSError:
+        log.warning("signed_state._quarantine: handled OSError", exc_info=True)
         pass

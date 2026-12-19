@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import socket
 import urllib.parse
@@ -10,6 +11,8 @@ from pathlib import Path
 import yaml
 
 from plex_queue.place import general_dirs
+
+log = logging.getLogger(__name__)
 
 # Placeholder values allowed at load time so setup can finish editing config.yaml.
 _SETUP_SECRET_PLACEHOLDERS = frozenset({"", "change-this-secret"})
@@ -217,6 +220,7 @@ def validate_search_endpoint(endpoint: str, *, resolve: bool = True) -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        log.debug("config.validate_search_endpoint: handled ValueError", exc_info=True)
         ip = None
     if ip is not None:
         _reject_special_ip(ip, host)
@@ -350,6 +354,7 @@ def _assert_public_dns(host: str) -> None:
         try:
             ip = ipaddress.ip_address(address)
         except ValueError:
+            log.debug("config._assert_public_dns: handled ValueError", exc_info=True)
             continue
         _reject_special_ip(ip, f"{host} -> {address}")
 

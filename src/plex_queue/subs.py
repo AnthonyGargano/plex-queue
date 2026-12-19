@@ -102,6 +102,7 @@ class SubsWorker:
                     if key and key not in self._priority:
                         self._priority.append(key)
                 except OSError:
+                    log.debug("subs.SubsWorker.queue_after_import: handled OSError", exc_info=True)
                     continue
             # Process a small burst immediately so new imports get subs soon.
             try:
@@ -183,6 +184,7 @@ class SubsWorker:
             try:
                 existing = dest.lstat()
             except FileNotFoundError:
+                log.debug("subs.SubsWorker.ensure_english: handled FileNotFoundError", exc_info=True)
                 existing = None
             if existing is not None and (
                 stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)
@@ -196,6 +198,7 @@ class SubsWorker:
             try:
                 part_info = partial.lstat()
             except FileNotFoundError:
+                log.debug("subs.SubsWorker.ensure_english: handled FileNotFoundError", exc_info=True)
                 part_info = None
             if part_info is not None and (
                 stat.S_ISLNK(part_info.st_mode) or not stat.S_ISREG(part_info.st_mode)
@@ -215,8 +218,10 @@ class SubsWorker:
             _write_sidecar(dest, payload)
             return SubsResult("downloaded", f"Wrote {dest.name}", key)
         except OpenSubtitlesError as exc:
+            log.warning("subs.SubsWorker.ensure_english: handled OpenSubtitlesError", exc_info=True)
             return SubsResult("failed", str(exc), key)
         except OSError as exc:
+            log.warning("subs.SubsWorker.ensure_english: handled OSError", exc_info=True)
             return SubsResult("failed", f"Filesystem error: {exc}", key)
 
     def _find_hit(self, video: Path):
@@ -372,11 +377,13 @@ def _sidecar_english(video: Path) -> bool:
     try:
         names = list(folder.iterdir())
     except OSError:
+        log.debug("subs._sidecar_english: handled OSError", exc_info=True)
         return False
     for item in names:
         try:
             info = item.lstat()
         except OSError:
+            log.debug("subs._sidecar_english: handled OSError", exc_info=True)
             continue
         # Symlink "sidecars" are not trusted English coverage.
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -433,6 +440,7 @@ def _plex_english_keys(plex_db: Path) -> frozenset[str] | None:
             ).fetchall(),
         )
     except (OSError, sqlite3.Error):
+        log.warning("subs._plex_english_keys: handled (OSError, sqlite3.Error)", exc_info=True)
         _plex_english_cache = (now, cache_key, None)
         return None
     found: set[str] = set()
@@ -523,6 +531,7 @@ def _write_sidecar(dest: Path, payload: bytes) -> None:
         try:
             existing = dest.lstat()
         except FileNotFoundError:
+            log.debug("subs._write_sidecar: handled FileNotFoundError", exc_info=True)
             existing = None
         if existing is not None:
             if stat.S_ISLNK(existing.st_mode):
@@ -540,6 +549,7 @@ def _write_sidecar(dest: Path, payload: bytes) -> None:
             try:
                 handle.close()
             except OSError:
+                log.warning("subs._write_sidecar: handled OSError", exc_info=True)
                 pass
         partial.unlink(missing_ok=True)
         raise
@@ -577,6 +587,7 @@ def _prepare_partial(partial: Path) -> None:
     try:
         info = partial.lstat()
     except FileNotFoundError:
+        log.debug("subs._prepare_partial: handled FileNotFoundError", exc_info=True)
         return
     if stat.S_ISLNK(info.st_mode):
         raise OSError("Refusing to write through a subtitle .part symlink.")

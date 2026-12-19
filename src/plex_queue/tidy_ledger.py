@@ -11,6 +11,11 @@ from plex_queue.signed_state import read_signed_json, write_signed_json
 log = logging.getLogger(__name__)
 
 
+def _skip_key(row: dict) -> tuple[str, str, str]:
+    source = os.path.normcase(os.path.normpath(str(row.get("source") or "")))
+    return str(row.get("kind") or ""), source, str(row.get("bucket") or "")
+
+
 class TidyLedger:
     """Persist proposed tidy actions in data/tidy.json."""
 
@@ -32,15 +37,26 @@ class TidyLedger:
             data = self._ensure()
             previous = data.get("actions") or {}
             sticky: dict[str, dict] = {}
+            skipped_moves: set[tuple[str, str, str]] = set()
             for key, row in previous.items():
                 status = row.get("status")
                 if status in {"done", "skipped"}:
                     sticky[key] = dict(row)
+                if status == "skipped" and row.get("kind") == "move":
+                    skipped_moves.add(_skip_key(row))
             fresh: dict[str, dict] = {}
             for row in actions:
                 key = str(row["id"])
                 # User dismissed or successfully finished — do not put it back.
                 if key in sticky:
+                    continue
+                # A skipped move stays skipped when only its folder name changed
+                # (ids hash the destination, which title fixes can alter).
+                if (
+                    row.get("kind") == "move"
+                    and row.get("status", "pending") == "pending"
+                    and _skip_key(row) in skipped_moves
+                ):
                     continue
                 fresh[key] = dict(row)
             # Drop stale pending/blocked/failed; keep sticky history + new open work.

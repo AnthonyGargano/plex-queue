@@ -68,6 +68,7 @@ def _tidy_kind_label(kind: str, confidence: str | None = None) -> str:
         "move": "moves",
         "rename": "renames",
         "scan": "orphans",
+        "leftover": "leftovers",
         "report": "reports",
     }.get(kind, kind or "actions")
 
@@ -377,6 +378,7 @@ class Service:
                 try:
                     inferred = lookup(query)
                 except (OSError, urllib.error.URLError, TimeoutError):
+                    log.warning("service.Service._request_body: handled (OSError, urllib.error.URLError, TimeoutError)", exc_info=True)
                     inferred = None
                 if inferred in {"movie", "show"}:
                     kind = inferred
@@ -802,6 +804,7 @@ class Service:
         try:
             members = list(lookup(name))
         except (TimeoutError, OSError):
+            log.warning("service.Service._fill_gaps: handled (TimeoutError, OSError)", exc_info=True)
             return "I couldn't look up that set of movies. Try again in a minute."
         if parsed.collection_limit:
             members = members[:parsed.collection_limit]
@@ -1057,6 +1060,7 @@ class Service:
         try:
             hits = self._search_hits(parsed, display)
         except Exception as exc:
+            log.warning("service.Service._boost_title_group: handled Exception", exc_info=True)
             return f"{short}  {name}: search failed ({public_error(exc)})"
         group_key = title_group_key(
             kind=parsed.kind,
@@ -1310,6 +1314,7 @@ class Service:
                     year=label.year if label else None,
                 )
             except OSError as exc:
+                log.warning("service.Service.drop_upgrade: handled OSError", exc_info=True)
                 return f"Could not move the old file: {public_error(exc)}"
             self.ledger.mark(
                 digest,
@@ -1480,6 +1485,7 @@ class Service:
             try:
                 activities = self.plex.list_activities()
             except Exception:
+                log.warning("service.Service._wait_for_plex_scan: handled Exception", exc_info=True)
                 activities = None
             if activities is None:
                 # Do not treat API failures as "scan finished".
@@ -1590,7 +1596,7 @@ class Service:
             if kind is None:
                 return (
                     "Unknown tidy list kind.\n"
-                    "Use: moves | renames | dupes | weak | orphans"
+                    "Use: moves | renames | dupes | weak | orphans | leftovers"
                 )
             # Match apply indexes: bare trash defaults to plex-linked dupes.
             conf = confidence
@@ -1692,6 +1698,7 @@ class Service:
                         upgrade_paths=self._upgrade_paths(),
                     )
                 except (OSError, sqlite3.Error) as exc:
+                    log.warning("service.Service.tidy_apply: handled (OSError, sqlite3.Error)", exc_info=True)
                     self.tidy_ledger.mark(
                         action_id, status="failed", error=public_error(exc),
                     )
@@ -1801,6 +1808,7 @@ class Service:
                 try:
                     applied = int(report.split("Applied ", 1)[1].split(" ", 1)[0])
                 except (IndexError, ValueError):
+                    log.debug("service.Service.tidy_auto_orphans: handled (IndexError, ValueError)", exc_info=True)
                     applied = 0
             if " failed" in report:
                 try:
@@ -1808,6 +1816,7 @@ class Service:
                         report.split(" action(s), ", 1)[1].split(" failed", 1)[0]
                     )
                 except (IndexError, ValueError):
+                    log.debug("service.Service.tidy_auto_orphans: handled (IndexError, ValueError)", exc_info=True)
                     failed = 1 if "Failed:" in report else 0
             emit(
                 "tidy.auto",
@@ -1848,8 +1857,8 @@ class Service:
             conf = "plex"
         rows = filter_confidence(rows, conf)
         label = _tidy_kind_label(next(iter(kinds)), conf)
-        # Large move/rename batches require an explicit selector (count/range/all).
-        if kinds & {"move", "rename"} and not (selector or "").strip():
+        # Large move/rename/leftover batches require an explicit selector (count/range/all).
+        if kinds & {"move", "rename", "leftover"} and not (selector or "").strip():
             return (
                 f"Pending {label} actions: {len(rows)}.\n"
                 "Pass a selector so this is intentional, e.g.\n"
@@ -1884,9 +1893,11 @@ class Service:
                         upgrade_paths=upgrade_paths,
                     )
                 except KeyboardInterrupt:
+                    log.debug("service.Service._tidy_apply_many: handled KeyboardInterrupt", exc_info=True)
                     interrupted = True
                     break
                 except (OSError, sqlite3.Error) as exc:
+                    log.warning("service.Service._tidy_apply_many: handled (OSError, sqlite3.Error)", exc_info=True)
                     self.tidy_ledger.mark(action_id, status="failed", error=public_error(exc))
                     failed += 1
                     failures.append(f"{action_id}: failed — {public_error(exc)}")
@@ -1956,7 +1967,7 @@ class Service:
             conf = "plex"
         rows = filter_confidence(rows, conf)
         label = _tidy_kind_label(next(iter(kinds)), conf)
-        if kinds & {"move", "rename"} and not (selector or "").strip():
+        if kinds & {"move", "rename", "leftover"} and not (selector or "").strip():
             return (
                 f"Pending {label} actions: {len(rows)}.\n"
                 f"Pass a selector, e.g. /tidy skip {label} all"
@@ -1988,7 +1999,7 @@ class Service:
         prior_moves: list[dict] = []
         if self.tidy_ledger is not None:
             prior_moves = self.tidy_ledger.list(
-                statuses={"done"}, kinds={"move"},
+                statuses={"done"}, kinds={"move", "rename", "trash"},
             )
         return audit(
             list(self.library.copies),
@@ -2251,6 +2262,7 @@ def _movie_cue_but_imdb_show(
     try:
         options = lookup(shown)
     except (OSError, urllib.error.URLError, TimeoutError):
+        log.warning("service._movie_cue_but_imdb_show: handled (OSError, urllib.error.URLError, TimeoutError)", exc_info=True)
         return None
     want = [token for token in tokenize(shown) if not is_year(token)]
     exact_show: list[Identity] = []
@@ -2357,6 +2369,7 @@ def _import_time(state: dict, dest: str) -> datetime | None:
         try:
             parsed = datetime.fromisoformat(str(raw))
         except ValueError:
+            log.debug("service._import_time: handled ValueError", exc_info=True)
             parsed = None
         if parsed is not None:
             if parsed.tzinfo is None:
@@ -2365,6 +2378,7 @@ def _import_time(state: dict, dest: str) -> datetime | None:
     try:
         mtime = Path(dest).stat().st_mtime
     except OSError:
+        log.debug("service._import_time: handled OSError", exc_info=True)
         return None
     return datetime.fromtimestamp(mtime, tz=timezone.utc)
 

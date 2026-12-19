@@ -96,6 +96,7 @@ class RequestOutcomeLog:
             try:
                 row = json.loads(text)
             except json.JSONDecodeError:
+                log.debug("request_log.RequestOutcomeLog.recent: handled json.JSONDecodeError", exc_info=True)
                 continue
             if not isinstance(row, dict):
                 continue

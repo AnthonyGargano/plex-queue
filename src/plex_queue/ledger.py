@@ -29,6 +29,7 @@ def elapsed_ms(stamp: object) -> int | None:
     try:
         then = datetime.fromisoformat(str(stamp))
     except ValueError:
+        log.debug("ledger.elapsed_ms: handled ValueError", exc_info=True)
         return None
     if then.tzinfo is None:
         then = then.replace(tzinfo=timezone.utc)
@@ -49,6 +50,7 @@ def _stamp_from_dest(dest: object) -> str | None:
     try:
         mtime = Path(str(dest)).stat().st_mtime
     except OSError:
+        log.warning("ledger._stamp_from_dest: handled OSError", exc_info=True)
         return None
     return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
 

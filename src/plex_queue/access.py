@@ -105,6 +105,7 @@ class Access:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            log.warning("access.Access._load: handled (OSError, UnicodeError, json.JSONDecodeError)", exc_info=True)
             self._quarantine(exc)
             return
         if not isinstance(raw, dict):
@@ -124,6 +125,7 @@ class Access:
         try:
             file_owner = int(body.get("owner_id") or 0)
         except (TypeError, ValueError):
+            log.debug("access.Access._load: handled (TypeError, ValueError)", exc_info=True)
             file_owner = 0
         if self._yaml_owner:
             self.owner_id = self._yaml_owner
@@ -145,6 +147,7 @@ class Access:
         try:
             file_extras = {int(item) for item in body.get("extra_allowed_user_ids") or []}
         except (TypeError, ValueError):
+            log.debug("access.Access._load: handled (TypeError, ValueError)", exc_info=True)
             file_extras = set()
         self._extra_allowed = file_extras - self._yaml_allowed
 
@@ -173,4 +176,5 @@ class Access:
         try:
             self.path.replace(bad)
         except OSError:
+            log.warning("access.Access._quarantine: handled OSError", exc_info=True)
             pass

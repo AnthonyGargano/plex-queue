@@ -391,6 +391,7 @@ def probe_height(path: str) -> int | None:
             **no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
+        log.warning("library.probe_height: handled (OSError, subprocess.TimeoutExpired)", exc_info=True)
         return None
     text = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
     parts = [part.strip() for part in text.split(",") if part.strip()]

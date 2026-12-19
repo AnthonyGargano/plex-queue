@@ -441,7 +441,7 @@ def build_application(
         if verb in {"list", "ls", "show"}:
             await reply(update, await _work(lambda: service.tidy_list(rest, uid), tidy=True))
             return
-        if verb in {"moves", "renames", "dupes", "weak"}:
+        if verb in {"moves", "renames", "dupes", "weak", "leftovers"}:
             needle = " ".join(part for part in [verb, rest] if part).strip()
             await reply(update, await _work(lambda: service.tidy_list(needle, uid), tidy=True))
             return
@@ -461,13 +461,14 @@ def build_application(
             "Usage: /tidy\n"
             "/tidy list moves\n"
             "/tidy list renames 41-80\n"
-            "/tidy list dupes|weak|orphans\n"
-            "/tidy moves   /tidy renames   /tidy dupes   /tidy weak\n"
+            "/tidy list dupes|weak|orphans|leftovers\n"
+            "/tidy moves   /tidy renames   /tidy dupes   /tidy weak   /tidy leftovers\n"
             "/tidy apply <id>\n"
             "/tidy apply dupes\n"
             "/tidy apply weak 20\n"
             "/tidy apply renames 50\n"
             "/tidy apply moves 1-20\n"
+            "/tidy apply leftovers 50\n"
             "/tidy orphans\n"
             "/tidy last\n"
             "/tidy skip <id>\n"
@@ -754,16 +755,20 @@ def build_application(
         try:
             return await asyncio.to_thread(func)
         except DelugeError as exc:
-            log.warning("deluge: %s", type(exc).__name__)
+            log.warning("deluge: %s: %s", type(exc).__name__, exc, exc_info=True)
             return public_error(exc)
         except OSError as exc:
             if tidy or str(exc).startswith("Plex database"):
-                log.warning("plex/tidy failed: %s", exc)
+                log.warning("plex/tidy failed: %s", exc, exc_info=True)
                 return public_error(exc)
-            log.warning("search failed: %s", exc)
+            log.warning(
+                "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
+            )
             return "The search index didn't answer. Try again in a minute."
         except (urllib.error.URLError, TimeoutError) as exc:
-            log.warning("search failed: %s", exc)
+            log.warning(
+                "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
+            )
             return "The search index didn't answer. Try again in a minute."
         except Exception:
             log.exception("request failed")
