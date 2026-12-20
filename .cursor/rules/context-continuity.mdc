@@ -1,0 +1,14 @@
+---
+description: Save and reuse project context handoffs under .cursor/context/
+alwaysApply: true
+---
+
+# Context continuity
+
+Handoffs live only under `.cursor/context/` in this repo.
+
+- **Do not** write context notes under library/import HDD roots (`D:\Movies`, `E:\Shows`, kids/anime/doc shelves, trash dirs, etc.). Those paths are for media lookups and imports.
+- At the start of substantive work, read `.cursor/context/LATEST.md`. Skim `INDEX.md` and open prior `handoffs/*.md` only when needed.
+- When the chat is getting long, before compaction, before a long pause, or when the user asks to save context: update `LATEST.md`, write `handoffs/YYYY-MM-DD_HHMM_<slug>.md`, and append a row to `INDEX.md`.
+- New handoffs should briefly reference the previous one by path instead of pasting it.
+- Keep notes short: goal, done, next, decisions, key files, open questions. No secrets, tokens, or raw config dumps.

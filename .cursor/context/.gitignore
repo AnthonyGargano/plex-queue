@@ -1,0 +1,4 @@
+# Keep handoffs/local snapshots out of git; track only the README.
+*
+!.gitignore
+!README.md

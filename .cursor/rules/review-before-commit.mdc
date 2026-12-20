@@ -1,0 +1,28 @@
+---
+description: Hard gate — after any code is written, recurse Bugbot + Security Review until both are clean
+alwaysApply: true
+---
+
+# Review gate after every code change (hard gate)
+
+**Bugbot** and **Security Review** are a hard gate on **every** code change in this repo — the moment code is written or edited, not only before commits, and not only when the user asks.
+
+## Required loop (no shortcuts)
+
+1. After implementing or changing code (any slice that produces a diff), **immediately** run **Bugbot** and **Security Review** on that diff (`uncommitted changes` while iterating; `branch changes` once work is on a branch).
+2. Fix every real finding.
+3. **Recurse** until both are clean in the same session:
+   - change → Bugbot + Security Review → fix → Bugbot + Security Review again
+   - Stop only when **Bugbot reports no bugs** and **Security Review reports no issues** on the **latest** diff (including fixes from prior passes).
+4. Do **not** stop after one review pass if findings remain. Do **not** call the work “done,” hand off, or move to the next feature until both are clean.
+5. **Do not create a git commit**, amend, or push until both reviews are clean for that diff.
+6. Do not treat “tests passed” or “lints clean” as a substitute for these reviews.
+7. If the user asks to commit/push and reviews are not done or not clean, run the review loop first (or refuse the commit until it passes).
+
+## Security focus (always)
+
+When Security Review runs, include attention to: path confinement, trash/move/delete safety, owner-only Telegram/CLI apply, symlink refusal, secrets in config/logs, and anything that can relocate or destroy library files.
+
+## After commit / follow-up fixes
+
+If a later fix lands, re-run the same recursive gate on the new diff before any further commit or “done” claim.

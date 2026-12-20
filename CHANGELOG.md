@@ -1,0 +1,42 @@
+# Changelog
+
+## Unreleased
+
+- `otel.endpoint` may point at a private LAN or Tailscale collector, not only loopback. Public addresses and this PC are still refused.
+- SSH tunnels no longer treat another process's local Deluge/Jackett forwards as their own. A leftover or partial tunnel is refused, and a new tunnel is ready only when this process's SSH session owns the local listen ports.
+- Download host is configurable as `local`, `hyperv`, or `ssh`. Legacy `vm:` + `deluge.ssh:` still loads as Hyper-V. `python -m plex_queue setup` and `configure download` can retarget the host after confirming the SSH fingerprint. Configure matches pinned fingerprints to the exact host, and SSH download hosts that resolve to this PC, including IPv4-mapped loopback, are refused.
+- Live Plex DB reads use a WAL-aware read-only connection with busy timeout and short retries, instead of `immutable=1` (which ignored the WAL and often looked “malformed” while Plex was writing). Import upgrade/index skip notices ping once per outage, not every 10-minute cycle.
+- Christmas shelf routing recognizes more movie titles (Bad Santa, Jingle All the Way, Elf, Spirited, …) for import and tidy moves, still without treating “Roman Holiday” as Christmas.
+- Standup specials (George Carlin / First Last: … titles, known comedians) import and tidy onto the Standup shelf from Movies or Documentary, without yanking franchises like Star Wars.
+- Standup routing keeps bio docs and Mark Twain Prize ceremonies out, and recognizes more working comedians so tidy recovery does not yank real specials back to Movies.
+- Tidy recovery no longer undoes intentional Documentary→Standup moves for person specials.
+- Import no longer aborts the whole cycle when a live Plex DB read returns SQLite “database disk image is malformed” (usually PMS writing). Upgrade checks skip that cycle and retry.
+- Mixed show+movie packs (for example a complete series plus the theatrical movie) split on import: episodes go to the show shelf, bundled movie files go to the movie shelf.
+- Hourly request budget is spent only when a request actually adds a torrent to Deluge (once per request). Titles already on Plex and lookups that add nothing no longer count. A separate loose `telegram.guest_lookup_limit` guards against lookup floods.
+- `telegram.guest_max_active` now counts only the requesting guest's own unfinished torrents (recorded as `requested_by` in the signed ledger), so a long owner queue no longer blocks guests. Torrents added before this change have no recorded requester and count for nobody.
+- `guest_max_active: 0` now really disables the cap (an explicit `0` used to fall back to 3).
+
+- Bare titles are looked up on IMDB and treated as a movie or show when the match is unambiguous.
+- Import copies onto an existing special shelf (kids, documentary, standup, and the others), or onto that shelf when the release name says so. Otherwise the generic movie or show drives.
+- Batch `/tidy apply` (and `/tidy orphans`) lists each done/failed action; `/tidy last` re-shows that report.
+
+## 0.1.0
+
+### Library tidy
+
+- Propose-and-confirm audit for duplicates, orphans/scans, misplaced moves, and layout renames.
+- Renames limited to movie release-junk folders; preserve title digits; skip collection packs and clean root-level `Title (Year)` files.
+- Moves trust specialized shelves; avoid yanking show extras into movies/christmas; narrower standup heuristics.
+- Owner Telegram + CLI apply/skip with batch selectors; sticky skipped/done ids across re-audits.
+
+### Plex refresh
+
+- Owner `/refresh` and CLI `python -m plex_queue refresh`.
+- Cancels in-progress PMS scans, refreshes every library section, posts `/activities` progress, then rereads the local index.
+- Patient wait defaults so multi-section scans are not declared finished between libraries.
+
+### Security / ops
+
+- Owner-only gates for tidy apply and full refresh; Plex token not logged.
+- Path confinement and symlink refusal on tidy apply unchanged.
+- Documentation: README ops guide, `SECURITY_homelab.md` refresh notes, `config.example.yaml` comments.
