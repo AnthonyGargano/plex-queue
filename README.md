@@ -1,6 +1,47 @@
-# plex-queue
+# Plex Queue
 
-A Telegram bot on this PC. It reads the Plex library and the video drives, then talks to Deluge on a download host: this PC, a local Hyper-V VM, or another machine over SSH. If a Hyper-V VM is off, the bot starts it and waits until SSH answers. A remote SSH host is never powered on by the bot. The SSH host key is pinned in `data/ssh_known_hosts`; a changed key is refused. `/claim` is limited to a few attempts per hour, and `/deny` clears that person's pending title choice.
+A self-hosted Python automation project that uses Telegram as an operator interface for a Plex media library and a Deluge download host. It checks the library before queueing transfers, coordinates local or remote hosts, and supports controlled library maintenance.
+
+This is a personal homelab project intended for media you are authorized to access and manage, not a production or multi-tenant service.
+
+[Setup](#setup) · [Architecture](#architecture) · [Library maintenance](#library-tidy) · [Observability](#observability-optional) · [Development](#development)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    User["Telegram owner / allowed guests"] --> Bot["Telegram bot"]
+    CLI["Local operator CLI"] --> App["Service and maintenance workflows"]
+    Bot --> App
+    App --> Library["Plex index and local media files"]
+    App --> Host["Download host: local, Hyper-V or SSH"]
+    Host --> Deluge["Deluge"]
+    App --> State["Local state and action ledgers"]
+    App -. "optional OTLP" .-> Collector["OpenTelemetry Collector"]
+    Collector --> Kafka["Kafka event topics"]
+    Collector --> Metrics["Prometheus metrics"]
+    Collector --> Logs["Loki logs"]
+    Collector --> Traces["Tempo traces"]
+    Metrics --> Grafana["Grafana"]
+    Logs --> Grafana
+    Traces --> Grafana
+```
+
+### Engineering decisions
+
+| Concern | Approach |
+|---|---|
+| Duplicate work | Check indexed and on-disk media before queuing; use explicit quality and coverage rules ([decide.py](src/plex_queue/decide.py)) |
+| Host orchestration | Separate local and remote download-host handling; Hyper-V guests may be started when needed, but remote SSH hosts are not powered on automatically ([host.py](src/plex_queue/host.py)) |
+| Access and trust | Owner/guest permissions, request limits, signed state and SSH host-key verification ([access.py](src/plex_queue/access.py), [signed_state.py](src/plex_queue/signed_state.py)) |
+| Safe library operations | Audit-first maintenance with explicit confirmation for trash, move and rename actions ([tidy.py](src/plex_queue/tidy.py)) |
+| Observability | Structured events and optional OTLP export to a locally deployed Collector; the Collector sends signals to Kafka and the monitoring backends ([observability](observability/README.md)) |
+
+The telemetry stack is optional and lab-oriented, not a hardened internet-facing deployment. The application continues operating when optional telemetry is unavailable. See [homelab security expectations](SECURITY_homelab.md) before deploying.
+
+## Request and queue behavior
+
+The bot reads the Plex library and configured video drives, then talks to Deluge on the application host, a local Hyper-V VM, or another machine over SSH. If a Hyper-V VM is off, the bot starts it and waits until SSH answers. A remote SSH host is never powered on by the bot. The SSH host key is pinned in `data/ssh_known_hosts`; a changed key is refused. `/claim` is limited to a few attempts per hour, and `/deny` clears that person's pending title choice.
 
 Send a title in Telegram. A bare title is looked up on IMDB; you are asked movie or TV show only when the title is both, or the lookup is unsure. When several IMDB titles match, the bot offers up to five numbered picks. An IMDB link, such as `https://www.imdb.com/title/tt0133093/`, names the exact title and skips that question. A season or episode code is treated as a show. Saying `Title movie` when IMDB only lists a TV show is challenged (reply with `tv show`, `S01`, or an IMDB link) instead of searching films blindly.
 
@@ -131,22 +172,22 @@ Guest limits (set under `telegram:` in `config.yaml`):
 
 1. In Telegram, open `@BotFather`, create a bot, and copy the token.
 2. Run `scripts\setup.ps1`.
-3. Edit `config.yaml`: token, a claim secret, and the Deluge password. The video folders are already filled in from this Plex server. Prefer `config.example.yaml` as the template for new machines.
+3. Edit the generated `config.yaml` with your token, private claim secret, Deluge credentials, and your own media paths. Use `config.example.yaml` as the starting template, and never commit real credentials.
 4. Run `.\.venv\Scripts\python.exe -m plex_queue setup` and choose `local`, `hyperv`, or `ssh`. For SSH hosts, confirm the host-key fingerprint before it is pinned.
 5. `.\.venv\Scripts\python.exe -m plex_queue check`
-
-To move Deluge later, run `.\.venv\Scripts\python.exe -m plex_queue configure download`.
 6. `.\.venv\Scripts\python.exe -m plex_queue`
 7. Message the bot `/claim your-secret`, then `/whoami` from anyone else and `/allow` that id.
+
+To move Deluge later, run `.\.venv\Scripts\python.exe -m plex_queue configure download`.
 
 `scripts\install-task.ps1` starts the bot when you sign in to Windows.
 
 ### Observability (optional)
 
 ```powershell
-cd observability
-docker compose up -d
-.\.venv\Scripts\pip.exe install -e ".[otel]"
+# Run from the repository root
+.\.venv\Scripts\python.exe -m pip install -e ".[otel]"
+docker compose -f observability/docker-compose.yml up -d
 # set otel.enabled: true in config.yaml, then restart the bot
 ```
 
@@ -163,8 +204,26 @@ Never commit real `config.yaml`, tokens, passwords, or private keys. `data/` hol
 
 ## Development
 
+Python 3.11+. Package layout is under `src/plex_queue/`. The development dependencies include pytest. The optional telemetry dependencies are installed with the `otel` extra.
+
+From the repository root, using the virtual environment created by `scripts/setup.ps1`:
+
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,otel]"
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-Python 3.11+. Package layout is under `src/plex_queue/`. This repo treats Bugbot + Security Review as a hard gate before commits that change behavior.
+### Test evidence
+
+| Area | Representative tests |
+|---|---|
+| Decision rules and duplicate prevention | [test_decide.py](tests/test_decide.py), [test_titles.py](tests/test_titles.py) |
+| Access control and limits | [test_access.py](tests/test_access.py), [test_guest_limits.py](tests/test_guest_limits.py) |
+| Host and VM orchestration | [test_host.py](tests/test_host.py), [test_vm.py](tests/test_vm.py) |
+| Library management | [test_import.py](tests/test_import.py), [test_tidy.py](tests/test_tidy.py), [test_upgrades.py](tests/test_upgrades.py) |
+| Security and state integrity | [test_security_hardening.py](tests/test_security_hardening.py), [test_signed_state.py](tests/test_signed_state.py) |
+| Telemetry and logging | [test_otel.py](tests/test_otel.py), [test_events.py](tests/test_events.py), [test_logsetup.py](tests/test_logsetup.py) |
+
+The connectivity check is a separate operator smoke test against a configured environment. Unit tests do not establish that a particular Plex, Telegram, Deluge or SSH deployment is healthy.
+
+This repo treats Bugbot + Security Review as a hard gate before commits that change behavior. See [SECURITY.md](SECURITY.md) and [SECURITY_homelab.md](SECURITY_homelab.md) for engineering and deployment expectations.
