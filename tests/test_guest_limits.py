@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from plex_queue import bot
 from plex_queue.bot import Limiter
 from plex_queue.errors import redact_paths
 from plex_queue.config import load_config
@@ -328,11 +329,13 @@ def test_a_ledger_failure_after_a_real_add_keeps_the_slot_spent(tmp_path):
     assert spent.left == 1  # so the hour still pays for it
 
 
-def test_a_refund_only_removes_its_own_hit():
+def test_a_refund_only_removes_its_own_hit(monkeypatch):
+    monkeypatch.setattr(bot.time, "monotonic", lambda: 100.0)
     limiter = Limiter()
     first = limiter.reserve(5, 3)
     second = limiter.reserve(5, 3)
     assert first is not None and second is not None
+    assert first is not second
     assert limiter.available(5, 3) == 1
     limiter.refund(5, first)
     assert limiter.available(5, 3) == 2
@@ -343,6 +346,39 @@ def test_a_refund_only_removes_its_own_hit():
     # The other in-flight hit was never touched; giving it back frees the last slot.
     limiter.refund(5, second)
     assert limiter.available(5, 3) == 3
+
+
+def test_limiter_refunds_the_full_cost_only_for_the_correct_user(monkeypatch):
+    monkeypatch.setattr(bot.time, "monotonic", lambda: 100.0)
+    limiter = Limiter()
+    first = limiter.reserve(ALICE, 5, cost=3)
+    second = limiter.reserve(ALICE, 5, cost=2)
+    other = limiter.reserve(BOB, 5, cost=2)
+    assert first is not None and second is not None and other is not None
+    assert limiter.available(ALICE, 5) == 0
+    assert limiter.reserve(ALICE, 5) is None
+    limiter.refund(BOB, first)
+    assert limiter.available(BOB, 5) == 3
+    limiter.refund(ALICE, first)
+    limiter.refund(ALICE, first)
+    assert limiter.available(ALICE, 5) == 3
+    limiter.refund(ALICE, second)
+    assert limiter.available(ALICE, 5) == 5
+
+
+def test_limiter_expired_reservation_cannot_refund_a_new_one(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    limiter = Limiter()
+    expired = limiter.reserve(ALICE, 3, window=10, cost=2)
+    assert expired is not None
+    clock[0] += 10
+    current = limiter.reserve(ALICE, 3, window=10, cost=2)
+    assert current is not None
+    limiter.refund(ALICE, expired)
+    assert limiter.available(ALICE, 3, window=10) == 1
+    limiter.refund(ALICE, current)
+    assert limiter.available(ALICE, 3, window=10) == 3
 
 
 def test_reserve_returns_none_when_full():

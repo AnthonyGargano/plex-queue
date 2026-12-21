@@ -78,6 +78,36 @@ def test_read_plex_does_not_retry_not_a_database(tmp_path, monkeypatch):
     assert time.monotonic() - started < 2
 
 
+def test_read_plex_validates_before_invoking_reader(tmp_path, monkeypatch):
+    bad = tmp_path / "not-a-db.db"
+    bad.write_bytes(b"not a sqlite database")
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(plexdb.time, "sleep", sleeps.append)
+    with pytest.raises(OSError, match="busy or unreadable"):
+        read_plex(bad, lambda connection: calls.append(connection))
+    assert calls == []
+    assert sleeps == []
+
+
+def test_connect_closes_connection_after_schema_read_failure(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    connection = Mock()
+
+    def execute(statement):
+        if statement.startswith("SELECT"):
+            raise sqlite3.DatabaseError("file is not a database")
+        return Mock()
+
+    connection.execute.side_effect = execute
+    monkeypatch.setattr(plexdb.sqlite3, "connect", lambda *args, **kwargs: connection)
+
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        plexdb._connect(tmp_path / "broken.db")
+    connection.close.assert_called_once_with()
+
+
 def test_plex_parts_by_item_reads_live_wal_db(tmp_path):
     db = tmp_path / "plex.db"
     connection = sqlite3.connect(db)
