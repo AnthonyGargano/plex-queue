@@ -1,5 +1,7 @@
 # Plex Queue
 
+[![CI](https://github.com/AnthonyGargano/plex-queue/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AnthonyGargano/plex-queue/actions/workflows/ci.yml)
+
 A self-hosted Python automation project that uses Telegram as an operator interface for a Plex media library and a Deluge download host. It checks the library before queueing transfers, coordinates local or remote hosts, and supports controlled library maintenance.
 
 This is a personal homelab project intended for media you are authorized to access and manage, not a production or multi-tenant service.
