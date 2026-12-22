@@ -228,4 +228,4 @@ From the repository root, using the virtual environment created by `scripts/setu
 
 The connectivity check is a separate operator smoke test against a configured environment. Unit tests do not establish that a particular Plex, Telegram, Deluge or SSH deployment is healthy.
 
-This repo treats Bugbot + Security Review as a hard gate before commits that change behavior. See [SECURITY.md](SECURITY.md) and [SECURITY_homelab.md](SECURITY_homelab.md) for engineering and deployment expectations.
+This repo requires code review and security review before commits that change behavior. See [SECURITY.md](SECURITY.md) and [SECURITY_homelab.md](SECURITY_homelab.md) for engineering and deployment expectations.
