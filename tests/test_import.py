@@ -1485,8 +1485,12 @@ def test_year_qualified_import_skips_yearless_folder_when_library_knows_another_
     importer = _importer(
         tmp_path, _Deluge([], set()), _Transport({}), None, [shows], library, 10 ** 12,
     )
-    assert importer._allow_yearless_show_folder(Label("show", "Doctor Who", 2005, season=5)) is False
-    assert importer._allow_yearless_show_folder(Label("show", "Breaking Bad", 2008, season=5)) is False
+    assert importer._allow_yearless_show_folder(
+        Label("show", "Doctor Who", 2005, season=5), shows,
+    ) is False
+    assert importer._allow_yearless_show_folder(
+        Label("show", "Breaking Bad", 2008, season=5), shows,
+    ) is False
     (shows / "Doctor Who (2005)").mkdir()
     assert infer_show_year(
         "Doctor.Who.S05.2005.1080p", "Doctor Who", [shows], {1963, 2005},

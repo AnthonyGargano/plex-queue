@@ -47,8 +47,11 @@ from plex_queue.identity import (
     MATCH,
     MISMATCH,
     classified_premiere_year,
+    copy_confirms_series_year,
     copy_match,
     release_identity,
+    replace_path_confirms_series,
+    series_identity_ready,
 )
 from plex_queue.library import fill_heights
 from plex_queue.models import Copy, Torrent, bucket, torrent_line
@@ -934,7 +937,7 @@ class Service:
                         real = item
                         break
         checked = real if real is not None else copy
-        return copy_match(parsed.year, checked) == MATCH
+        return copy_confirms_series_year(parsed.year, checked)
 
     def _safe_upgrade_targets(self, parsed: Request, hit, replacing, replacing_all=None):
         """Do not retire a file unless it is confirmed as the requested series."""
@@ -1424,6 +1427,21 @@ class Service:
             if label is None:
                 label = self.ledger.label(item.hash)
         parsed, display = request_from_label_or_name(label, primary.name)
+        if any(
+            not series_identity_ready(
+                parsed.year, item.name,
+                ledger_year=(
+                    self.ledger.label(item.hash).year
+                    if self.ledger.label(item.hash) is not None
+                    else None
+                ),
+            )
+            for item in members
+            if parsed.kind == "show" and parsed.year
+        ):
+            return (
+                f"{short}  {name}: cannot confirm which series this download belongs to"
+            )
         if (
             parsed.kind == "show"
             and not parsed.year
@@ -1687,13 +1705,30 @@ class Service:
             candidates = candidate_replace_paths(state)
             if not candidates:
                 return "That upgrade has no old file path recorded."
+            label = self.ledger.label(digest)
+            if label is not None and label.kind == "show" and label.year:
+                candidates = [
+                    path for path in candidates
+                    if replace_path_confirms_series(
+                        label.year,
+                        path,
+                        library=self.library,
+                        title=label.title,
+                        season=label.season,
+                        episode=label.episode,
+                    )
+                ]
+                if not candidates:
+                    return (
+                        "That old library file is not confirmed as "
+                        f"{label.title} ({label.year}), so I will not retire it."
+                    )
             live = [Path(path) for path in candidates if os.path.lexists(path)]
             if not live:
                 self._clear_replace_siblings(digest, candidates, "gone")
                 self.ledger.mark(digest, upgrade_status="gone")
                 self.ledger.flush()
                 return "That old library file is already gone. Cleared it from the list."
-            label = self.ledger.label(digest)
             new_paths = list(state.get("new_paths") or [])
             drops = list(live)
             if (
@@ -1724,6 +1759,23 @@ class Service:
                 else:
                     if check.status == "ready" and check.drops:
                         drops = list(check.drops)
+            if label is not None and label.kind == "show" and label.year:
+                drops = [
+                    path for path in drops
+                    if replace_path_confirms_series(
+                        label.year,
+                        str(path),
+                        library=self.library,
+                        title=label.title,
+                        season=label.season,
+                        episode=label.episode,
+                    )
+                ]
+                if not drops:
+                    return (
+                        "That old library file is not confirmed as "
+                        f"{label.title} ({label.year}), so I will not retire it."
+                    )
             claimed_row = self.ledger.claim_upgrade_drop(digest, {"pending"})
             if claimed_row is None:
                 return "That upgrade was already handled."

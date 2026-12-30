@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from plex_queue.models import Hit, Torrent
 from plex_queue.place import cleaned_title, is_complete
-from plex_queue.identity import classified_premiere_year
+from plex_queue.identity import classified_premiere_year, series_identity_ready
 from plex_queue.titles import parse_request, tokenize, video_height
 
 log = logging.getLogger(__name__)
@@ -133,9 +133,25 @@ def title_group_key_from_label(label) -> str | None:
     )
 
 
+def torrent_confirms_labeled_series(ledger, torrent: Torrent | None) -> bool:
+    """True when a torrent's name and persisted label establish the same series."""
+    if torrent is None:
+        return False
+    if ledger is None:
+        return True
+    label = ledger.label(torrent.hash)
+    if label is None or label.kind != "show" or not label.year:
+        return True
+    return series_identity_ready(
+        label.year, torrent.name, ledger_year=label.year,
+    )
+
+
 def title_group_key_for_torrent(ledger, torrent: Torrent) -> str | None:
     """Resolve a title key from ledger label/state, else parse the torrent name."""
     if ledger is not None:
+        if not torrent_confirms_labeled_series(ledger, torrent):
+            return None
         label = ledger.label(torrent.hash)
         keyed = title_group_key_from_label(label)
         if keyed and title_key_is_precise(keyed):
@@ -212,9 +228,23 @@ def _confirmed_torrent_year(ledger, torrent: Torrent | None) -> int | None:
 def _boost_siblings_share_confirmed_series(
     ledger, finished: Torrent | None, sibling: Torrent | None,
 ) -> bool:
+    """True when both torrents share a confirmed year and the same release group."""
+    if finished is None or sibling is None:
+        return False
+    if not torrent_confirms_labeled_series(ledger, finished):
+        return False
+    if not torrent_confirms_labeled_series(ledger, sibling):
+        return False
     finished_year = _confirmed_torrent_year(ledger, finished)
     sibling_year = _confirmed_torrent_year(ledger, sibling)
-    return bool(finished_year and sibling_year and finished_year == sibling_year)
+    if not (finished_year and sibling_year and finished_year == sibling_year):
+        return False
+    finished_key = title_group_key_for_torrent(ledger, finished)
+    sibling_key = title_group_key_for_torrent(ledger, sibling)
+    return bool(
+        title_key_is_precise(finished_key)
+        and finished_key == sibling_key
+    )
 
 
 def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:

@@ -156,6 +156,69 @@ def copy_match(request_year: int | None, copy: Copy) -> str:
     return AMBIGUOUS
 
 
+def series_identity_ready(
+    request_year: int | None,
+    name: str,
+    *,
+    ledger_year: int | None = None,
+    provider_imdb: str | None = None,
+    request_imdb: str | None = None,
+) -> bool:
+    """True when a year-qualified series identity is confirmed and non-conflicting."""
+    if not request_year:
+        return True
+    return release_identity(
+        request_year, name,
+        ledger_year=ledger_year,
+        provider_imdb=provider_imdb,
+        request_imdb=request_imdb,
+    ) == MATCH
+
+
+def copy_confirms_series_year(request_year: int | None, copy: Copy | None) -> bool:
+    """True when a library copy is confirmed as the requested series."""
+    if not request_year:
+        return True
+    if copy is None:
+        return False
+    return copy_match(request_year, copy) == MATCH
+
+
+def replace_path_confirms_series(
+    request_year: int | None,
+    replace_path: str,
+    *,
+    library=None,
+    title: str = "",
+    season: int | None = None,
+    episode: int | None = None,
+) -> bool:
+    """True when a persisted replacement path is confirmed as the labeled series."""
+    if not request_year or not replace_path:
+        return True
+    path = Path(replace_path)
+    copy = None
+    if library is not None:
+        needle = str(path).replace("\\", "/").lower()
+        for item in getattr(library, "copies", ()) or ():
+            if item.path and item.path.replace("\\", "/").lower() == needle:
+                copy = item
+                break
+    if copy is None and path.exists():
+        from plex_queue.library import copy_from_file
+
+        try:
+            copy = copy_from_file(path)
+        except OSError:
+            copy = None
+    if copy is None:
+        copy = Copy(
+            "episode", title or path.stem, None, title or None,
+            season, episode, None, str(path),
+        )
+    return copy_confirms_series_year(request_year, copy)
+
+
 def _folder_year(path: Path) -> int | None:
     from plex_queue.library import _year_from_show_folder
 

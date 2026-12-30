@@ -321,6 +321,7 @@ def test_yearless_folder_is_not_reused_without_affirmative_identity_evidence(tmp
     )
     assert importer._allow_yearless_show_folder(
         Label("show", "Doctor Who", 2005, season=5),
+        shows,
     ) is False
     importer.cycle(notify=False)
     placed = shows / "Doctor Who (2005)" / "Season 05" / "Doctor.Who.2005.S05E03.1080p.mkv"
