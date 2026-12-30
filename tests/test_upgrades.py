@@ -130,7 +130,83 @@ def test_request_remembers_replace_path_for_upgrades(tmp_path):
     assert state["replace_height"] == 384
 
 
-def test_promote_upgrade_when_plex_confirms(tmp_path):
+def test_auto_drop_upgrade_when_plex_confirms(tmp_path):
+    movies = tmp_path / "Movies"
+    trash = tmp_path / "trash"
+    old_dir = movies / "Example (2019) [DVDRip]"
+    new_dir = movies / "Example (2019)"
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir(parents=True)
+    old = old_dir / "Example (2019).avi"
+    old_sub = old_dir / "Example (2019).eng.srt"
+    poster = old_dir / "poster.jpg"
+    new = new_dir / "Example.2019.1080p.BluRay.mkv"
+    old.write_bytes(b"old")
+    old_sub.write_bytes(b"sub")
+    poster.write_bytes(b"jpg")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [
+        (1, str(old), 900, 384),
+        (1, str(new), 1920, 800),
+    ])
+    digest = "ef" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(new_dir),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="awaiting_plex",
+    )
+    library = Library(None, [movies])
+    library.loaded = True
+    library.copies = [
+        Copy("movie", "Example", 2019, None, None, None, 384, str(old), ("example",)),
+        Copy("movie", "Example", 2019, None, None, None, 1080, str(new), ("example",)),
+    ]
+    refreshed: list[Path] = []
+
+    class Plex:
+        def refresh_dirs(self, directories):
+            refreshed.extend(directories)
+            return [], list(directories)
+
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=Plex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        library=library,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=trash,
+        recycle=False,
+    )
+    notes = importer.cycle(notify=False)
+    assert ledger.state(digest)["upgrade_status"] == "trashed"
+    assert not old.exists()
+    assert not old_dir.exists()
+    assert new.exists()
+    assert [copy.path for copy in library.copies] == [str(new)]
+    assert old_dir in refreshed
+    assert any("Upgraded Example (2019) (384p → 1080p)" in note for note in notes)
+
+
+def test_manual_upgrade_review_mode_keeps_pending_when_auto_drop_disabled(tmp_path):
     movies = tmp_path / "Movies"
     movies.mkdir()
     old = movies / "old.mkv"
@@ -171,10 +247,287 @@ def test_promote_upgrade_when_plex_confirms(tmp_path):
         plex_db=db,
         min_height=1080,
         library_roots=[movies],
+        auto_drop_upgrades=False,
     )
     notes = importer.cycle(notify=False)
     assert ledger.state(digest)["upgrade_status"] == "pending"
+    assert old.exists()
     assert any("Upgrade ready for review" in note for note in notes)
+
+
+def test_auto_drop_refuses_when_new_file_missing_on_disk(tmp_path):
+    movies = tmp_path / "Movies"
+    trash = tmp_path / "trash"
+    movies.mkdir()
+    old = movies / "old.mkv"
+    missing_new = movies / "new.mkv"
+    old.write_bytes(b"old")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [
+        (1, str(old), 900, 384),
+        (1, str(missing_new), 1920, 1080),
+    ])
+    digest = "ab" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(missing_new)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=trash,
+        recycle=False,
+    )
+    importer.cycle(notify=False)
+    assert old.exists()
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+
+
+def test_auto_drop_season_pack_waits_for_scan_then_drops_all_weak_episodes(tmp_path):
+    shows = tmp_path / "Shows"
+    trash = tmp_path / "trash"
+    old_s1 = shows / "Old Show (2005)" / "Season 1"
+    new_s1 = shows / "Old Show" / "Season 01"
+    old_s1.mkdir(parents=True)
+    new_s1.mkdir(parents=True)
+    old_e1 = old_s1 / "Old Show - S01E01.avi"
+    old_e2 = old_s1 / "Old Show - S01E02.avi"
+    old_e3_hd = old_s1 / "Old Show - S01E03.mkv"
+    new_e1 = new_s1 / "Old.Show.S01E01.1080p.mkv"
+    new_e2 = new_s1 / "Old.Show.S01E02.1080p.mkv"
+    new_e3 = new_s1 / "Old.Show.S01E03.2160p.mkv"
+    for path in (old_e1, old_e2, old_e3_hd, new_e1, new_e2, new_e3):
+        path.write_bytes(b"video")
+    db = tmp_path / "plex.db"
+    # First cycle: Plex has only indexed E01 of the new pack so far.
+    _plex_versions(db, [
+        (10, str(old_e1), 640, 352),
+        (10, str(new_e1), 1920, 1080),
+        (11, str(old_e2), 640, 352),
+        (12, str(old_e3_hd), 1920, 1080),
+    ])
+    digest = "cd" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    # Legacy row shape: only replace_path (E01) was recorded at queue time.
+    ledger.remember(
+        digest,
+        Label("show", "Old Show", 2005, season=1, episode=None),
+        replace_path=str(old_e1),
+        replace_height=352,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(new_s1),
+        scanned=True,
+        new_paths=[str(new_e1), str(new_e2), str(new_e3)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[shows],
+        show_dirs=[shows],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: False,  # VM is asleep; local Plex check still runs!
+        plex_db=db,
+        min_height=1080,
+        library_roots=[shows],
+        trash_dir=trash,
+        recycle=False,
+    )
+    first = importer.cycle(notify=False)
+    assert first == []
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+    assert old_e1.exists() and old_e2.exists()
+
+    # Second cycle: Plex finished indexing the pack.
+    db.unlink()
+    _plex_versions(db, [
+        (10, str(old_e1), 640, 352),
+        (10, str(new_e1), 1920, 1080),
+        (11, str(old_e2), 640, 352),
+        (11, str(new_e2), 1920, 1080),
+        (12, str(old_e3_hd), 1920, 1080),
+        (12, str(new_e3), 3840, 2160),
+    ])
+    second = importer.cycle(notify=False)
+    assert ledger.state(digest)["upgrade_status"] == "trashed"
+    assert not old_e1.exists()
+    assert not old_e2.exists()
+    # Episode 3 already met min_height (1080p) — never dropped as an unrecorded sibling.
+    assert old_e3_hd.exists()
+    assert any("moved 2 old episode file(s)" in note for note in second)
+
+
+def test_double_episode_file_waits_for_both_episodes_replaced(tmp_path):
+    db = tmp_path / "plex.db"
+    combined = str(tmp_path / "S01E01-E02.avi")
+    new_e1 = str(tmp_path / "S01E01.mkv")
+    new_e2 = str(tmp_path / "S01E02.mkv")
+    _plex_versions(db, [
+        (1, combined, 640, 360),
+        (1, new_e1, 1920, 1080),
+        (2, combined, 640, 360),
+    ])
+    assert plex_new_is_best(db, [new_e1], 1080, replace_path=combined, replace_height=360) is False
+    db.unlink()
+    _plex_versions(db, [
+        (1, combined, 640, 360),
+        (1, new_e1, 1920, 1080),
+        (2, combined, 640, 360),
+        (2, new_e2, 1920, 1080),
+    ])
+    assert plex_new_is_best(db, [new_e1, new_e2], 1080, replace_path=combined, replace_height=360) is True
+
+
+def test_season_request_records_all_weak_episode_replace_paths(tmp_path):
+    shows = tmp_path / "Shows"
+    s1 = shows / "Midnight Garden" / "Season 1"
+    s1.mkdir(parents=True)
+    e1 = s1 / "Midnight Garden S01E01.avi"
+    e2 = s1 / "Midnight Garden S01E02.avi"
+    e3 = s1 / "Midnight Garden S01E03.mkv"
+    for path in (e1, e2, e3):
+        path.write_bytes(b"v")
+    library = Library(None, [shows])
+    library.loaded = True
+    library.copies = [
+        Copy("episode", "E1", None, "Midnight Garden", 1, 1, 360, str(e1), ("midnight","garden")),
+        Copy("episode", "E2", None, "Midnight Garden", 1, 2, 480, str(e2), ("midnight","garden")),
+        Copy("episode", "E3", None, "Midnight Garden", 1, 3, 1080, str(e3), ("midnight","garden")),
+    ]
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "77" * 20
+
+    class Deluge:
+        def list_torrents(self):
+            return []
+
+        def add_magnet(self, magnet):
+            self.magnet = magnet
+
+    class Search:
+        def search(self, query, match_as=None):
+            return [Hit("Midnight.Garden.S01.1080p.BluRay", digest, 25, 1)]
+
+    service = Service(
+        library, Search(), Deluge(), ledger=ledger, roots=[shows],
+    )
+    service.request("Midnight Garden S01", kind="show")
+    state = ledger.state(digest)
+    assert state["replace_path"] == str(e1)
+    assert set(state["replace_paths"]) == {str(e1), str(e2)}
+    assert str(e3) not in state["replace_paths"]
+
+
+def test_auto_drop_retries_quietly_after_locked_file_failure(tmp_path, monkeypatch):
+    movies = tmp_path / "Movies"
+    trash = tmp_path / "trash"
+    movies.mkdir()
+    old = movies / "old.mkv"
+    new = movies / "new.mkv"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [
+        (1, str(old), 900, 384),
+        (1, str(new), 1920, 1080),
+    ])
+    digest = "99" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=trash,
+        recycle=False,
+    )
+    real_move = move_to_trash
+    blocked = {"fail": True}
+
+    def flaky_move(*args, **kwargs):
+        if blocked["fail"]:
+            raise OSError("file is in use")
+        return real_move(*args, **kwargs)
+
+    monkeypatch.setattr("plex_queue.upgrades.move_to_trash", flaky_move)
+    first = importer.cycle(notify=False)
+    assert any("could not drop old copy yet" in note for note in first)
+    assert ledger.state(digest)["upgrade_status"] == "pending"
+    assert old.exists()
+
+    # Same error next cycle does not spam again.
+    second = importer.cycle(notify=False)
+    assert second == []
+
+    # File unlocked: next cycle finishes automatically.
+    blocked["fail"] = False
+    third = importer.cycle(notify=False)
+    assert not old.exists()
+    assert ledger.state(digest)["upgrade_status"] == "trashed"
+    assert any("Upgraded Example (2019)" in note for note in third)
+
+
+def test_keep_prevents_trashing_race(tmp_path):
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "aa" * 20
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(tmp_path / "old.mkv"),
+        replace_height=480,
+    )
+    assert ledger.keep_upgrade_if_open(digest, {"awaiting_import", "awaiting_plex", "pending"}) is True
+    assert ledger.claim_upgrade_drop(digest, {"awaiting_import", "awaiting_plex", "pending"}) is None
+    assert ledger.state(digest)["upgrade_status"] == "kept"
 
 
 def test_malformed_plex_db_does_not_abort_import_cycle(tmp_path):
@@ -560,3 +913,267 @@ def _config(tmp_path: Path, owner_id: int = 0) -> Config:
         otel_endpoint="http://127.0.0.1:4317",
         otel_service_name="plex-queue",
     )
+
+
+def test_claim_upgrade_drop_does_not_retake_live_trashing_claim(tmp_path):
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "bb" * 20
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(tmp_path / "old.mkv"),
+        replace_height=480,
+    )
+    ledger.mark(digest, upgrade_status="pending")
+    allowed = {"pending", "trashing"}
+    assert ledger.claim_upgrade_drop(digest, allowed) is not None
+    assert ledger.state(digest)["upgrade_status"] == "trashing"
+    # A concurrent claimer (e.g. the importer during a /drop) must back off.
+    assert ledger.claim_upgrade_drop(digest, allowed) is None
+    # A claim left behind by a crash is eventually reclaimable.
+    ledger.mark(digest, upgrade_claim_owner="previous-process")
+    assert ledger.claim_upgrade_drop(digest, allowed) is not None
+
+
+def test_auto_drop_waits_when_old_copy_has_no_known_resolution(tmp_path):
+    movies = tmp_path / "Movies"
+    trash = tmp_path / "trash"
+    movies.mkdir()
+    mystery = movies / "Example.mkv"  # no resolution in the name; Plex has not measured it
+    new = movies / "Example.2019.1080p.mkv"
+    mystery.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [
+        (1, str(mystery), 1920, None),
+        (1, str(new), 1920, 1080),
+    ])
+    digest = "cc" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_paths=[str(mystery)],
+        replace_height=None,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=trash,
+        recycle=False,
+    )
+    importer.cycle(notify=False)
+    assert mystery.exists()
+    assert ledger.state(digest)["upgrade_status"] != "trashed"
+
+
+def test_stale_trashing_claim_is_reopened_when_plex_not_ready(tmp_path):
+    movies = tmp_path / "Movies"
+    movies.mkdir()
+    old = movies / "Example.480p.mkv"
+    new = movies / "Example.2019.1080p.mkv"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [(1, str(old), 640, 480)])  # new file not indexed yet
+    digest = "dd" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=480,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="trashing",
+        upgrade_claim_owner="previous-process",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=tmp_path / "trash",
+        recycle=False,
+    )
+    importer.cycle(notify=False)
+    assert old.exists()
+    assert ledger.state(digest)["upgrade_status"] == "awaiting_plex"
+
+
+def test_live_trashing_claim_is_left_alone_by_importer(tmp_path):
+    movies = tmp_path / "Movies"
+    movies.mkdir()
+    old = movies / "old.mkv"
+    new = movies / "new.mkv"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [(1, str(old), 900, 384), (1, str(new), 1920, 1080)])
+    digest = "ee" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="pending",
+    )
+    assert ledger.claim_upgrade_drop(digest, {"pending"}) is not None  # a /drop in flight
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=tmp_path / "trash",
+        recycle=False,
+    )
+    assert importer.cycle(notify=False) == []
+    assert old.exists()
+    assert ledger.state(digest)["upgrade_status"] == "trashing"
+
+
+def test_mark_upgrade_if_open_does_not_overwrite_keep(tmp_path):
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "f1" * 20
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(tmp_path / "old.mkv"),
+        replace_height=480,
+    )
+    assert ledger.keep_upgrade_if_open(digest, {"awaiting_import", "awaiting_plex", "pending"})
+    ok = ledger.mark_upgrade_if_open(
+        digest, {"awaiting_import", "awaiting_plex", "needs_video", "pending"},
+        upgrade_status="awaiting_plex",
+    )
+    assert ok is False
+    assert ledger.state(digest)["upgrade_status"] == "kept"
+
+
+def test_claim_upgrade_drop_reverts_when_flush_fails(tmp_path, monkeypatch):
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "f2" * 20
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(tmp_path / "old.mkv"),
+        replace_height=480,
+    )
+    ledger.mark(digest, upgrade_status="pending")
+
+    def boom():
+        raise OSError("disk locked")
+
+    monkeypatch.setattr(ledger, "_flush_unlocked", boom)
+    try:
+        ledger.claim_upgrade_drop(digest, {"pending"})
+    except OSError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected OSError")
+    assert ledger.state(digest)["upgrade_status"] == "pending"
+
+
+def test_auto_drop_note_survives_ledger_flush_failure(tmp_path, monkeypatch):
+    movies = tmp_path / "Movies"
+    trash = tmp_path / "trash"
+    movies.mkdir()
+    old = movies / "old.mkv"
+    new = movies / "new.mkv"
+    old.write_bytes(b"old")
+    new.write_bytes(b"new")
+    db = tmp_path / "plex.db"
+    _plex_versions(db, [(1, str(old), 900, 384), (1, str(new), 1920, 1080)])
+    digest = "f3" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(
+        digest,
+        Label("movie", "Example", 2019),
+        replace_path=str(old),
+        replace_height=384,
+    )
+    ledger.mark(
+        digest,
+        status="imported",
+        dest=str(movies),
+        scanned=True,
+        new_paths=[str(new)],
+        upgrade_status="awaiting_plex",
+    )
+    importer = Importer(
+        deluge=_EmptyDeluge(),
+        ledger=ledger,
+        movie_dirs=[movies],
+        show_dirs=[movies],
+        margin=0,
+        transport=None,
+        plex=_NoPlex(),
+        notify=lambda text: None,
+        reachable=lambda: True,
+        plex_db=db,
+        min_height=1080,
+        library_roots=[movies],
+        trash_dir=trash,
+        recycle=False,
+    )
+    calls = {"n": 0}
+    real_flush = ledger.flush
+
+    def flaky_flush():
+        calls["n"] += 1
+        if calls["n"] > 1:  # first flush is claim_upgrade_drop's own unlocked write path
+            raise OSError("imports.json is locked")
+        return real_flush()
+
+    monkeypatch.setattr(ledger, "flush", flaky_flush)
+    notes = importer.cycle(notify=False)
+    assert not old.exists()
+    assert any("Upgraded Example (2019)" in note for note in notes)
+    assert not any("Plex database was busy" in note for note in notes)

@@ -101,6 +101,47 @@ def _season_upgrade_target(
     return None
 
 
+def replaceable_copies(
+    copies: list[Copy],
+    min_height: int,
+    *,
+    season_coverage: bool = False,
+) -> list[Copy]:
+    """Owned lower-quality copies that a queued upgrade should retire.
+
+    For a season pack, returns every below-quality episode copy in the season
+    (excluding episodes that already have a ``min_height``+ copy).
+    """
+    if not season_coverage:
+        known = [copy for copy in copies if copy.height]
+        if not known or any((copy.height or 0) >= min_height for copy in known):
+            return []
+        return [
+            copy for copy in copies
+            if copy.path and (not copy.height or copy.height < min_height)
+        ]
+    best_height_by_ep: dict[int, int] = {}
+    for copy in copies:
+        if not copy.episode:
+            continue
+        height = copy.height or 0
+        if height > best_height_by_ep.get(copy.episode, -1):
+            best_height_by_ep[copy.episode] = height
+    weak_eps = {
+        ep for ep, height in best_height_by_ep.items() if height < min_height
+    }
+    if not weak_eps:
+        return []
+    out = [
+        copy for copy in copies
+        if copy.path
+        and copy.episode in weak_eps
+        and (not copy.height or copy.height < min_height)
+    ]
+    out.sort(key=lambda copy: (copy.episode or 0, copy.height or 0, copy.path))
+    return out
+
+
 def _decide_title(copies: list[Copy], hits: list[Hit], min_height: int) -> Decision:
     known = [copy for copy in copies if copy.height]
     unknown = [copy for copy in copies if not copy.height]

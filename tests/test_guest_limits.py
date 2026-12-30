@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from plex_queue import bot
 from plex_queue.bot import Limiter
-from plex_queue.errors import redact_paths
+from plex_queue.errors import public_error, redact_paths
 from plex_queue.config import load_config
 from plex_queue.ledger import Ledger
 from plex_queue.library import Library
@@ -514,6 +514,14 @@ def test_redact_paths_covers_windows_and_linux_library_mounts():
     assert redact_paths("see /mnt/shows/Bob") == "see [path]"
     assert redact_paths("see /media/tv/Bob") == "see [path]"
     assert redact_paths("/Volumes/Media/Bob") == "[path]"
+    assert "TV Shows" not in redact_paths(r"could not trash E:\TV Shows\Film.mkv")
+    assert redact_paths(r"could not trash E:\TV Shows\Film.mkv") == "could not trash [path]"
+    assert redact_paths(r"Could not copy E:\TV Shows\Film.mkv: disk full") == (
+        "Could not copy [path]: disk full"
+    )
+    link = "https://www.imdb.com/title/tt0133093/ tv show"
+    assert redact_paths(link) == link
+    assert "imdb.com" in public_error(link)
 
 
 def test_failed_ledger_write_is_recorded_on_the_next_look(tmp_path):

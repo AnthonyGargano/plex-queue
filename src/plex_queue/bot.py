@@ -62,7 +62,7 @@ A lower copy queues a higher-quality one when a release exists.
 A title you don't have is queued.
 
 Finished downloads land on the shelf that title already uses (kids, documentary, standup, and the others) when that is clear, otherwise on the movie or show drive with enough free space. The VM copy is removed and Plex is scanned.
-After Plex is serving the new higher-quality file, the owner can /upgrades and /drop the old copy to the Recycle Bin (not hard-deleted).
+Once Plex confirms a higher-quality upgrade on the same library item, the old lower-quality copy is moved into import.trash_dir automatically (not hard-deleted).
 """
 
 CHOOSE = InlineKeyboardMarkup(
@@ -77,8 +77,8 @@ OWNER_HELP = """\
 /rmdata <id>  remove from Deluge and delete the files
 /scan  reread local Plex DB and the drives (no PMS full scan)
 /refresh  stop in-progress PMS scans, fully rescan every section (progress), then reread
-/upgrades  lower-quality copies ready to retire after a confirmed upgrade
-/drop <id>  move that old copy to the Recycle Bin (Windows)
+/upgrades  in-flight or stuck quality upgrades (confirmed ones drop automatically)
+/drop <id>  retire a pending old copy manually
 /keep <id>  leave the old copy and clear it from the list
 /tidy  audit library (duplicates, orphans, misplaced, release-junk renames)
 /tidy list moves|renames|dupes|weak|orphans  browse ledger (same indexes as apply)
@@ -760,22 +760,27 @@ def build_application(
             return await asyncio.to_thread(func)
         except DelugeError as exc:
             log.warning("deluge: %s: %s", type(exc).__name__, exc, exc_info=True)
+            emit("bot.error", status="error", kind="deluge", error=public_error(exc))
             return public_error(exc)
         except OSError as exc:
             if tidy or str(exc).startswith("Plex database"):
                 log.warning("plex/tidy failed: %s", exc, exc_info=True)
+                emit("bot.error", status="error", kind="plex", error=public_error(exc))
                 return public_error(exc)
             log.warning(
                 "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
             )
+            emit("bot.error", status="error", kind="search", error=public_error(exc))
             return "The search index didn't answer. Try again in a minute."
         except (urllib.error.URLError, TimeoutError) as exc:
             log.warning(
                 "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
             )
+            emit("bot.error", status="error", kind="search", error=public_error(exc))
             return "The search index didn't answer. Try again in a minute."
-        except Exception:
+        except Exception as exc:
             log.exception("request failed")
+            emit("bot.error", status="error", kind="request", error=public_error(exc))
             return "Something went wrong. The details are in the bot log."
 
     async def active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

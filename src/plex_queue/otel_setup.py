@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import threading
 import urllib.parse
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -26,9 +27,18 @@ _import_counter = None
 _tidy_counter = None
 _request_counter = None
 _backlog_gauge = None
+_deluge_gauge = None
 _duration_hist = None
 _providers: list[Any] = []
 _log_handler: logging.Handler | None = None
+_warn_handler: logging.Handler | None = None
+_gauge_lock = threading.Lock()
+_gauges_ready = False
+_last_backlog = {"downloading": 0, "awaiting_plex": 0}
+_last_deluge = {"active": 0, "queued": 0, "done": 0}
+_heartbeat_stop = threading.Event()
+_heartbeat_thread: threading.Thread | None = None
+_GAUGE_HEARTBEAT_SECONDS = 30
 
 # Bot replies are seconds. A download can take hours before it is on disk and in Plex.
 _DURATION_BUCKETS_MS = (
@@ -52,10 +62,12 @@ def setup_otel(
     endpoint: str,
     service_name: str,
     service_version: str = "0.1.0",
+    secrets: list[str] | tuple[str, ...] = (),
 ) -> bool:
     """Initialize OTEL providers. Returns True when export is active."""
     global _active, _tracer, _event_counter, _import_counter, _tidy_counter
-    global _request_counter, _backlog_gauge, _duration_hist, _providers, _log_handler
+    global _request_counter, _backlog_gauge, _deluge_gauge, _duration_hist
+    global _providers, _log_handler, _warn_handler
 
     shutdown_otel()
     if not enabled:
@@ -98,6 +110,7 @@ def setup_otel(
 
     created: list[Any] = []
     handler: logging.Handler | None = None
+    warn_handler: logging.Handler | None = None
     try:
         resource = Resource.create(
             {
@@ -107,13 +120,20 @@ def setup_otel(
         )
         tracer_provider = TracerProvider(resource=resource)
         created.append(tracer_provider)
+        insecure = _otlp_insecure(endpoint)
+        span_exporter = OTLPSpanExporter(endpoint=endpoint, insecure=insecure)
+        if not insecure:
+            _pin_remote_https_exporter(span_exporter, endpoint)
         tracer_provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, insecure=True))
+            BatchSpanProcessor(span_exporter)
         )
         trace.set_tracer_provider(tracer_provider)
 
+        metric_exporter = OTLPMetricExporter(endpoint=endpoint, insecure=insecure)
+        if not insecure:
+            _pin_remote_https_exporter(metric_exporter, endpoint)
         metric_reader = PeriodicExportingMetricReader(
-            OTLPMetricExporter(endpoint=endpoint, insecure=True),
+            metric_exporter,
             export_interval_millis=15000,
         )
         meter_provider = MeterProvider(
@@ -133,15 +153,27 @@ def setup_otel(
 
         logger_provider = LoggerProvider(resource=resource)
         created.append(logger_provider)
+        log_exporter = OTLPLogExporter(endpoint=endpoint, insecure=insecure)
+        if not insecure:
+            _pin_remote_https_exporter(log_exporter, endpoint)
         logger_provider.add_log_record_processor(
-            BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, insecure=True))
+            BatchLogRecordProcessor(log_exporter)
         )
         set_logger_provider(logger_provider)
 
         # Bridge plex_queue.events JSON lines into the OTEL logs pipeline.
-        handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
+        handler = _basename_otel_handler(
+            LoggingHandler, logger_provider, logging.INFO,
+        )
         events_log = logging.getLogger("plex_queue.events")
         events_log.addHandler(handler)
+
+        # Human WARNING+ logs stay off the events logger. Export a redacted
+        # copy so Grafana can show operational errors, not only JSON events.
+        warn_handler = _redacting_otel_handler(
+            LoggingHandler, logger_provider, secrets,
+        )
+        logging.getLogger().addHandler(warn_handler)
 
         meter = metrics.get_meter("plex_queue")
         _tracer = trace.get_tracer("plex_queue")
@@ -165,6 +197,10 @@ def setup_otel(
             "plex_queue.requests.backlog",
             description="Requested torrents still downloading or not yet in Plex",
         )
+        _deluge_gauge = meter.create_gauge(
+            "plex_queue.deluge.torrents",
+            description="Deluge torrents by Telegram bucket: active, queued, done",
+        )
         _duration_hist = meter.create_histogram(
             "plex_queue.operation.duration",
             unit="ms",
@@ -172,8 +208,9 @@ def setup_otel(
         )
         _providers = list(created)
         _log_handler = handler
+        _warn_handler = warn_handler
         _active = True
-        record_backlog(downloading=0, awaiting_plex=0)
+        _start_gauge_heartbeat()
         log.info("otel export enabled → %s", endpoint)
         return True
     except Exception as exc:  # fail-open
@@ -182,6 +219,13 @@ def setup_otel(
             logging.getLogger("plex_queue.events").removeHandler(handler)
             try:
                 handler.close()
+            except Exception:
+                log.debug("otel_setup.setup_otel: handled Exception", exc_info=True)
+                pass
+        if warn_handler is not None:
+            logging.getLogger().removeHandler(warn_handler)
+            try:
+                warn_handler.close()
             except Exception:
                 log.debug("otel_setup.setup_otel: handled Exception", exc_info=True)
                 pass
@@ -198,16 +242,21 @@ def setup_otel(
         _tidy_counter = None
         _request_counter = None
         _backlog_gauge = None
+        _deluge_gauge = None
         _duration_hist = None
         _providers = []
         _log_handler = None
+        _warn_handler = None
         return False
 
 
 def shutdown_otel() -> None:
     global _active, _tracer, _event_counter, _import_counter, _tidy_counter
-    global _request_counter, _backlog_gauge, _duration_hist, _providers, _log_handler
+    global _request_counter, _backlog_gauge, _deluge_gauge, _duration_hist
+    global _providers, _log_handler, _warn_handler, _gauges_ready
 
+    _stop_gauge_heartbeat()
+    _gauges_ready = False
     if _log_handler is not None:
         logging.getLogger("plex_queue.events").removeHandler(_log_handler)
         try:
@@ -216,6 +265,14 @@ def shutdown_otel() -> None:
             log.debug("otel_setup.shutdown_otel: handled Exception", exc_info=True)
             pass
         _log_handler = None
+    if _warn_handler is not None:
+        logging.getLogger().removeHandler(_warn_handler)
+        try:
+            _warn_handler.close()
+        except Exception:
+            log.debug("otel_setup.shutdown_otel: handled Exception", exc_info=True)
+            pass
+        _warn_handler = None
 
     providers = list(_providers)
     _active = False
@@ -225,6 +282,7 @@ def shutdown_otel() -> None:
     _tidy_counter = None
     _request_counter = None
     _backlog_gauge = None
+    _deluge_gauge = None
     _duration_hist = None
     _providers = []
     for provider in providers:
@@ -259,7 +317,47 @@ def validate_otel_endpoint(endpoint: str) -> str:
         host_part = f"[{host}]" if ":" in host else host
         return f"{scheme}://{host_part}:{port}"
     pinned = _private_otel_host(host)
+    if scheme == "https":
+        # Keep the configured hostname so TLS can match the collector certificate.
+        host_part = f"[{host}]" if ":" in host else host
+        return f"https://{host_part}:{port}"
     return f"{scheme}://{pinned}:{port}"
+
+
+def _otlp_insecure(endpoint: str) -> bool:
+    """Use TLS only when the collector URL is https://."""
+    return (urllib.parse.urlparse(endpoint).scheme or "").lower() != "https"
+
+
+def _pin_remote_https_exporter(exporter, endpoint: str) -> None:
+    """Dial the validated private IPv4 while keeping TLS on the configured name."""
+    parsed = urllib.parse.urlparse(endpoint)
+    host = (parsed.hostname or "").strip().lower()
+    port = parsed.port or 4317
+    pinned = _private_otel_host(host)
+    import grpc
+    from opentelemetry.exporter.otlp.proto.grpc.exporter import _get_credentials
+    from opentelemetry.sdk.environment_variables import (
+        OTEL_EXPORTER_OTLP_CERTIFICATE,
+        OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+        OTEL_EXPORTER_OTLP_CLIENT_KEY,
+    )
+
+    credentials = _get_credentials(
+        None,
+        OTEL_EXPORTER_OTLP_CERTIFICATE,
+        OTEL_EXPORTER_OTLP_CLIENT_KEY,
+        OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+    )
+    options = []
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        options.append(("grpc.ssl_target_name_override", host))
+    channel = grpc.secure_channel(
+        f"{pinned}:{port}", credentials, options=options or None,
+    )
+    exporter._client = exporter._stub(channel)
 
 
 def _private_otel_host(host: str) -> str:
@@ -290,21 +388,43 @@ def _private_otel_host(host: str) -> str:
     chosen = ""
     for entry in answers:
         address = entry[4][0].split("%", 1)[0]
-        if _address_is_this_pc(address):
-            raise ValueError("otel.endpoint host is not allowed")
         try:
             parsed = ipaddress.ip_address(address)
         except ValueError:
             continue
-        if parsed.version != 4 or _download_ip_blocked(parsed):
+        mapped = parsed.ipv4_mapped if parsed.version == 6 else None
+        check = mapped or parsed
+        if _address_is_this_pc(address) or _address_is_this_pc(str(check)):
+            raise ValueError("otel.endpoint host is not allowed")
+        if check.version != 4:
+            if not parsed.is_private:
+                raise ValueError("otel.endpoint host must be a private or Tailscale address")
             continue
-        if not (parsed.is_private or parsed in _CGNAT):
+        if _download_ip_blocked(check):
+            continue
+        if not (check.is_private or check in _CGNAT):
             raise ValueError("otel.endpoint host must be a private or Tailscale address")
         if not chosen:
-            chosen = address
+            chosen = str(check)
     if not chosen:
         raise ValueError("otel.endpoint host did not resolve")
+    _reject_vpn_rewritten_public_host(host, chosen)
     return chosen
+
+
+def _reject_vpn_rewritten_public_host(host: str, chosen: str) -> None:
+    """Refuse a public name whose VPN DNS answer looked like a private collector."""
+    from plex_queue import public_dns
+
+    confirmed, lookup_ok = public_dns._doh_public_addresses(host)
+    if confirmed:
+        raise ValueError("otel.endpoint host must be a private or Tailscale address")
+    if lookup_ok:
+        return
+    # NordVPN rewrites public names into 10.0.0.0/8. If DoH cannot confirm the
+    # name, refuse that range. Other private LAN and Tailscale answers stay usable.
+    if ipaddress.ip_address(chosen) in ipaddress.ip_network("10.0.0.0/8"):
+        raise ValueError("otel.endpoint host did not resolve")
 
 
 def _assert_localhost_loopback() -> str:
@@ -340,13 +460,158 @@ def _assert_localhost_loopback() -> str:
 
 def record_backlog(*, downloading: int, awaiting_plex: int) -> None:
     """Publish how many requested torrents are still in flight."""
-    if not _active or _backlog_gauge is None:
+    global _gauges_ready
+    with _gauge_lock:
+        _last_backlog["downloading"] = max(0, int(downloading))
+        _last_backlog["awaiting_plex"] = max(0, int(awaiting_plex))
+        _gauges_ready = True
+    _publish_gauges()
+
+
+def record_awaiting_plex(awaiting_plex: int) -> None:
+    """Update the Plex backlog without clearing the last download count."""
+    global _gauges_ready
+    with _gauge_lock:
+        _last_backlog["awaiting_plex"] = max(0, int(awaiting_plex))
+        _gauges_ready = True
+    _publish_gauges()
+
+
+def record_deluge(*, active: int, queued: int, done: int) -> None:
+    """Publish the current Deluge buckets used by /active, /queue, and /done."""
+    global _gauges_ready
+    with _gauge_lock:
+        _last_deluge["active"] = max(0, int(active))
+        _last_deluge["queued"] = max(0, int(queued))
+        _last_deluge["done"] = max(0, int(done))
+        _gauges_ready = True
+    _publish_gauges()
+
+
+def _publish_gauges() -> None:
+    if not _active or not _gauges_ready:
         return
     try:
-        _backlog_gauge.set(max(0, int(downloading)), {"stage": "downloading"})
-        _backlog_gauge.set(max(0, int(awaiting_plex)), {"stage": "awaiting_plex"})
+        with _gauge_lock:
+            backlog = dict(_last_backlog)
+            deluge = dict(_last_deluge)
+        if _backlog_gauge is not None:
+            _backlog_gauge.set(backlog["downloading"], {"stage": "downloading"})
+            _backlog_gauge.set(backlog["awaiting_plex"], {"stage": "awaiting_plex"})
+        if _deluge_gauge is not None:
+            for bucket, count in deluge.items():
+                _deluge_gauge.set(count, {"bucket": bucket})
     except Exception as exc:
-        log.debug("otel backlog gauge failed: %s", exc)
+        log.debug("otel gauge publish failed: %s", exc)
+
+
+def _start_gauge_heartbeat() -> None:
+    """Re-set gauges so Prometheus does not drop them between 10-minute imports."""
+    global _heartbeat_thread
+    _stop_gauge_heartbeat()
+    _heartbeat_stop.clear()
+
+    def _loop() -> None:
+        while not _heartbeat_stop.wait(_GAUGE_HEARTBEAT_SECONDS):
+            _publish_gauges()
+
+    _heartbeat_thread = threading.Thread(
+        target=_loop, name="plex-queue-otel-gauges", daemon=True,
+    )
+    _heartbeat_thread.start()
+
+
+def _stop_gauge_heartbeat() -> None:
+    global _heartbeat_thread
+    _heartbeat_stop.set()
+    thread = _heartbeat_thread
+    _heartbeat_thread = None
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
+
+
+class _SkipEventsFilter(logging.Filter):
+    """JSON events already export on plex_queue.events; skip exporter retry noise."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        name = record.name
+        if name == "plex_queue.events" or name.startswith("plex_queue.events."):
+            return False
+        if name == "opentelemetry" or name.startswith("opentelemetry."):
+            return False
+        return True
+
+
+def _basename_record(record: logging.LogRecord) -> logging.LogRecord:
+    """Keep OTEL code.filepath from exporting the install or home directory."""
+    clone = logging.makeLogRecord(record.__dict__)
+    name = str(record.filename or record.pathname or "log")
+    clone.pathname = name
+    clone.filename = name
+    return clone
+
+
+def _basename_otel_handler(handler_cls, logger_provider, level: int) -> logging.Handler:
+    inner = handler_cls(level=level, logger_provider=logger_provider)
+
+    class _BasenameOtelHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                inner.emit(_basename_record(record))
+            except Exception:
+                log.debug("otel event export failed", exc_info=True)
+
+        def close(self) -> None:
+            try:
+                inner.close()
+            except Exception:
+                log.debug("otel event handler close failed", exc_info=True)
+            super().close()
+
+    return _BasenameOtelHandler(level=level)
+
+
+def _redacting_otel_handler(handler_cls, logger_provider, secrets) -> logging.Handler:
+    """WARNING+ OTEL handler that redacts secrets and leaves the original record."""
+    from plex_queue.errors import redact_paths
+    from plex_queue.logsetup import RedactingFormatter, redact_text
+
+    secrets = tuple(secrets or ())
+    inner = handler_cls(level=logging.WARNING, logger_provider=logger_provider)
+
+    class _RedactingOtelHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                clone = _basename_record(record)
+                formatter = RedactingFormatter("%(message)s", secrets)
+                body = redact_paths(formatter.format(record))
+                if record.exc_info and record.exc_info[1] is not None:
+                    detail = redact_paths(
+                        redact_text(str(record.exc_info[1]), secrets)
+                    )
+                    detail = " ".join(detail.split())
+                    if len(detail) > 180:
+                        detail = detail[:179] + "…"
+                    if detail and detail not in body:
+                        body = f"{body} ({detail})"
+                clone.msg = f"{record.levelname} {record.name}: {body}"
+                clone.args = ()
+                clone.exc_info = None
+                clone.exc_text = None
+                inner.emit(clone)
+            except Exception:
+                log.debug("otel warning export failed", exc_info=True)
+
+        def close(self) -> None:
+            try:
+                inner.close()
+            except Exception:
+                log.debug("otel warning handler close failed", exc_info=True)
+            super().close()
+
+    handler = _RedactingOtelHandler(level=logging.WARNING)
+    handler.addFilter(_SkipEventsFilter())
+    return handler
 
 
 def _metric_label(value: object, *, fallback: str) -> str:

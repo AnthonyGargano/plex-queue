@@ -12,9 +12,9 @@ from pathlib import Path
 from plex_queue.errors import public_error, redact_paths
 from plex_queue.events import duration_ms, emit, timed
 from plex_queue.fetch import TransferError
-from plex_queue.ledger import elapsed_ms, utc_now_iso
-from plex_queue.otel_setup import record_backlog
-from plex_queue.models import pick_for_removal
+from plex_queue.ledger import elapsed_ms, upgrade_claim_is_stale, utc_now_iso
+from plex_queue.models import bucket, pick_for_removal
+from plex_queue.otel_setup import record_awaiting_plex, record_backlog, record_deluge
 from plex_queue.place import (
     SUBTITLE_EXTENSIONS,
     Label,
@@ -32,12 +32,16 @@ from plex_queue.place import (
 from plex_queue.titles import parse_request
 from plex_queue.boost import clear_boost_siblings
 from plex_queue.upgrades import (
+    RECYCLE_BIN,
+    merge_trash_paths,
+    candidate_replace_paths,
+    confirmed_upgrade_drops,
     path_key,
     plex_new_height,
-    plex_new_is_best,
     plex_parts_by_item,
     plex_paths_known,
     plex_share_item,
+    retire_replaced_files,
     video_locals,
 )
 
@@ -71,6 +75,9 @@ class Importer:
         buckets=None,
         subs_worker=None,
         tidy_auto=None,
+        trash_dir=None,
+        auto_drop_upgrades: bool = True,
+        recycle: bool | None = None,
     ):
         self.deluge = deluge
         self.ledger = ledger
@@ -98,6 +105,9 @@ class Importer:
         self.subs_worker = subs_worker
         # Optional callable() -> str: after a successful cycle, apply orphan scans only.
         self.tidy_auto = tidy_auto
+        self.trash_dir = Path(trash_dir) if trash_dir else None
+        self.auto_drop_upgrades = bool(auto_drop_upgrades)
+        self.recycle = recycle
         if download_roots is None:
             self.download_roots = ("/home/ttt/Downloads",)
         else:
@@ -145,15 +155,24 @@ class Importer:
                 emit("import.cycle", status="fail", error=public_error(exc))
                 return [f"Import cycle stopped early: {public_error(exc)}"]
             finally:
-                self.ledger.flush()
+                self._flush_quietly()
 
     def _cycle_body(self) -> list[str]:
         if not self.reachable():
-            log.info("import skipped; %s is not reachable", self.vm_name)
-            from plex_queue.events import emit
-
-            emit("import.cycle", status="skip", reason="vm_unreachable")
-            return []
+            # Already-transferred upgrades only need local Plex + local drives.
+            local_notes: list[str] = []
+            if self._has_post_import_upgrades():
+                local_notes.extend(self._run_upgrade_checks())
+            if not local_notes:
+                log.info("import skipped; %s is not reachable", self.vm_name)
+                emit("import.cycle", status="skip", reason="vm_unreachable")
+                self._note_plex_arrivals()
+                self._publish_backlog()
+                return []
+            emit("import.cycle", status="ok", notes=len(local_notes), reason="local_upgrades_only")
+            self._note_plex_arrivals()
+            self._publish_backlog()
+            return local_notes
         finished, hashes = self.deluge.snapshot()
         notes = []
         scan_dirs: list[Path] = []
@@ -265,20 +284,7 @@ class Importer:
                         notes.append(note)
                 elif recovered:
                     self._clear_plex_busy(_PLEX_BUSY_INDEX)
-        try:
-            notes.extend(self._promote_upgrades())
-        except (OSError, sqlite3.Error) as exc:
-            # Live Plex DB reads can fail while PMS is writing. Do not abort
-            # the whole import cycle; retry next cycle, but ping only once.
-            log.warning("upgrade promotion skipped: %s", public_error(exc))
-            note = self._note_plex_busy(
-                _PLEX_BUSY_UPGRADES,
-                "Skipped upgrade checks this cycle — Plex database was busy or "
-                f"unreadable ({public_error(exc)}). Will retry next cycle.",
-            )
-            if note:
-                notes.append(note)
-        self._clear_plex_busy_if_readable()
+        notes.extend(self._run_upgrade_checks())
         # Retry sibling cleanup only while a boost_group remains (failed remove).
         for info_hash, state in self.ledger.states().items():
             if state.get("status") not in {"imported", "copied"}:
@@ -309,8 +315,6 @@ class Importer:
         self._publish_backlog()
         # Idle upgrade backlog is for /upgrades — do not ping every timer tick.
         log.info("import cycle finished (%s note(s))", len(notes))
-        from plex_queue.events import emit
-
         emit("import.cycle", status="ok", notes=len(notes))
         return notes
 
@@ -357,10 +361,15 @@ class Importer:
                 )
                 self.ledger.remember(download.hash, inferred)
                 # Drop movie upgrade target — it must not follow a show import.
-                if state.get("replace_path") or state.get("upgrade_status"):
+                if (
+                    state.get("replace_path")
+                    or state.get("replace_paths")
+                    or state.get("upgrade_status")
+                ):
                     self.ledger.mark(
                         download.hash,
                         replace_path=None,
+                        replace_paths=None,
                         replace_height=None,
                         upgrade_status=None,
                     )
@@ -626,13 +635,46 @@ class Importer:
             "I'll move it when it has finished and a drive has room."
         )
 
+    def _has_post_import_upgrades(self) -> bool:
+        active = {"awaiting_import", "awaiting_plex", "needs_video", "trashing"}
+        if self.auto_drop_upgrades:
+            active.add("pending")
+        for state in self.ledger.states().values():
+            if state.get("status") not in {"imported", "copied"}:
+                continue
+            if state.get("upgrade_status") not in active:
+                continue
+            if candidate_replace_paths(state):
+                return True
+        return False
+
+    def _run_upgrade_checks(self) -> list[str]:
+        notes: list[str] = []
+        try:
+            # Notes are appended in place so ones for rows already handled (a file
+            # moved, a note flagged as sent) survive a later row's Plex/ledger error.
+            self._promote_upgrades(notes)
+        except (OSError, sqlite3.Error) as exc:
+            # Live Plex DB reads can fail while PMS is writing. Do not abort
+            # the whole import cycle; retry next cycle, but ping only once.
+            log.warning("upgrade promotion skipped: %s", public_error(exc))
+            note = self._note_plex_busy(
+                _PLEX_BUSY_UPGRADES,
+                "Skipped upgrade checks this cycle — Plex database was busy or "
+                f"unreadable ({public_error(exc)}). Will retry next cycle.",
+            )
+            if note:
+                notes.append(note)
+        self._clear_plex_busy_if_readable()
+        return notes
+
     def _upgrade_fields(self, info_hash: str, jobs) -> dict:
         state = self.ledger.state(info_hash) or {}
-        replace_path = state.get("replace_path")
-        if not replace_path:
+        candidates = candidate_replace_paths(state)
+        if not candidates:
             return {}
         roots = self.library_roots or tuple(self.movie_dirs + self.show_dirs)
-        if roots and not under_roots(Path(replace_path), roots):
+        if roots and any(not _non_symlink_under_roots(Path(path), roots) for path in candidates):
             return {"upgrade_status": "kept", "upgrade_note": "replace_outside_roots"}
         videos = video_locals(jobs)
         if not videos:
@@ -645,130 +687,173 @@ class Importer:
             "upgrade_status": "awaiting_plex",
         }
 
-    def _promote_upgrades(self) -> list[str]:
-        notes = []
+    def _promote_upgrades(self, notes: list[str] | None = None) -> list[str]:
+        if notes is None:
+            notes = []
         roots = self.library_roots or tuple(self.movie_dirs + self.show_dirs)
+        pre_plex = {"awaiting_import", "awaiting_plex", "needs_video"}
+        active = set(pre_plex)
+        if self.auto_drop_upgrades:
+            active.add("pending")
+        # A live "trashing" claim belongs to a /drop or an earlier cycle that is
+        # still moving files and is left alone. A claim left behind by a crash is
+        # reopened (independent of Plex) so /keep, /drop and /upgrades see it again.
+        for info_hash, state in self.ledger.states().items():
+            if state.get("upgrade_status") == "trashing" and upgrade_claim_is_stale(state):
+                self.ledger.mark(
+                    info_hash, upgrade_status="awaiting_plex", upgrade_reopened=True,
+                )
+        states = self.ledger.states()
         awaiting = [
             (info_hash, state)
-            for info_hash, state in self.ledger.states().items()
-            if state.get("upgrade_status") in {
-                "awaiting_import", "awaiting_plex", "needs_video",
-            }
+            for info_hash, state in states.items()
+            if state.get("upgrade_status") in active
         ]
-        if awaiting and (self.plex_db is None or not self.plex_db.exists()):
+        needs_plex = any(
+            state.get("upgrade_status") in pre_plex for _digest, state in awaiting
+        )
+        if needs_plex and (self.plex_db is None or not self.plex_db.exists()):
             note = (
                 "Upgrade review is waiting, but the Plex database is missing. "
-                "Set library.plex_db so I can confirm the new file before /upgrades."
+                "Set library.plex_db so I can confirm the new file before retiring the old copy."
             )
             once = self._once("__upgrade_plex_db__", "needs_plex_db", note)
             if once:
                 notes.append(once)
             return notes
-        # Best pending upgrade per old library file: digest -> measured new height.
+        if not awaiting or self.plex_db is None or not self.plex_db.exists():
+            return notes
+        # Best pending upgrade per old library file in manual-review mode.
         claimed: dict[str, tuple[str, int]] = {}
-        for digest, state in self.ledger.states().items():
-            if state.get("upgrade_status") != "pending":
-                continue
-            replace = state.get("replace_path")
-            if not replace:
-                continue
-            height = int(state.get("new_height") or 0)
-            claimed[path_key(replace)] = (digest, height)
+        if not self.auto_drop_upgrades:
+            for digest, state in states.items():
+                if state.get("upgrade_status") != "pending":
+                    continue
+                replace = state.get("replace_path")
+                if not replace:
+                    continue
+                height = int(state.get("new_height") or 0)
+                claimed[path_key(replace)] = (digest, height)
         for info_hash, state in awaiting:
             status = state.get("upgrade_status")
-            replace_path = state.get("replace_path")
-            if not replace_path:
+            candidates = candidate_replace_paths(state)
+            if not candidates:
                 continue
+            replace_path = candidates[0]
             old_key = path_key(replace_path)
             label = self.ledger.label(info_hash)
-            title = label.title if label else info_hash[:6]
-            if roots and not under_roots(Path(replace_path), roots):
-                if not state.get("upgrade_note_sent"):
-                    notes.append(
-                        f"Upgrade for {title}: old file is outside library roots, "
-                        "so I will not offer /drop for it."
-                    )
-                self.ledger.mark(
+            raw_title = label.title if label else info_hash[:6]
+            shown_title = f"{raw_title} ({label.year})" if (label and label.year) else raw_title
+            if roots and any(not _non_symlink_under_roots(Path(path), roots) for path in candidates):
+                if self._mark_open_upgrade(
                     info_hash, upgrade_status="kept", upgrade_note_sent=True,
-                )
+                ) and not state.get("upgrade_note_sent"):
+                    notes.append(
+                        f"Upgrade for {raw_title}: old file is outside library roots, "
+                        "so I will not retire it."
+                    )
                 continue
-            if not Path(replace_path).is_file():
-                self.ledger.mark(info_hash, upgrade_status="gone")
+            live_candidates = [path for path in candidates if os.path.lexists(path)]
+            if not live_candidates:
+                self._mark_open_upgrade(
+                    info_hash,
+                    upgrade_status=(
+                        "trashed"
+                        if state.get("upgrade_reopened") or state.get("trash_paths")
+                        else "gone"
+                    ),
+                )
                 continue
             if state.get("status") not in {"imported", "copied"}:
                 continue
             new_paths = list(state.get("new_paths") or [])
             # Legacy rows stored only the largest episode; expand once from dest
-            # without pulling the old replace_path (still on disk until /drop).
+            # without pulling the old replace_path(s).
             if state.get("dest") and len(new_paths) <= 1:
-                old_key = path_key(replace_path) if replace_path else ""
+                old_keys = {path_key(path) for path in candidates}
                 recovered = [
                     path for path in _videos_under(Path(state["dest"]))
-                    if path_key(path) != old_key
+                    if path_key(path) not in old_keys
                 ]
                 if recovered and len(recovered) > len(new_paths):
                     new_paths = recovered
                     self.ledger.mark(info_hash, new_paths=new_paths)
             if not new_paths:
-                if not state.get("upgrade_note_sent"):
-                    notes.append(
-                        f"Upgrade for {title}: imported, but I could not find a "
-                        f"main video file to confirm in Plex. "
-                        f"Use /keep {info_hash[:6]} if needed."
-                    )
-                self.ledger.mark(
+                if self._mark_open_upgrade(
                     info_hash,
                     upgrade_status="needs_video",
                     upgrade_note_sent=True,
-                )
+                ) and not state.get("upgrade_note_sent"):
+                    notes.append(
+                        f"Upgrade for {raw_title}: imported, but I could not find a "
+                        f"main video file to confirm in Plex. "
+                        f"Use /keep {info_hash[:6]} if needed."
+                    )
                 continue
             replace_height = state.get("replace_height")
-            if isinstance(replace_height, int):
-                old_height_hint = replace_height
-            else:
-                old_height_hint = None
-            if not plex_new_is_best(
+            old_height_hint = replace_height if isinstance(replace_height, int) else None
+            season_pack = bool(
+                label is not None
+                and label.kind == "show"
+                and label.season is not None
+                and label.episode is None
+            )
+            prev_indexed = state.get("upgrade_indexed_count")
+            check = confirmed_upgrade_drops(
                 self.plex_db,
                 new_paths,
                 self.min_height,
                 replace_path=replace_path,
+                replace_paths=candidates,
                 replace_height=old_height_hint,
-            ):
-                # Promote import/recovery states into awaiting_plex; do not
-                # relabel an already-waiting row, and never invent awaiting_plex
-                # from an unrelated status.
+                roots=roots,
+                season_pack=season_pack,
+                prev_indexed_count=prev_indexed if isinstance(prev_indexed, int) else None,
+            )
+            if check.status != "ready":
+                if (
+                    check.indexed_count is not None
+                    and check.indexed_count != prev_indexed
+                ):
+                    self._mark_open_upgrade(
+                        info_hash,
+                        upgrade_status="awaiting_plex",
+                        upgrade_indexed_count=check.indexed_count,
+                    )
+                    continue
                 if status in {"awaiting_import", "needs_video"}:
-                    self.ledger.mark(info_hash, upgrade_status="awaiting_plex")
-                if not state.get("upgrade_mismatch_noted"):
-                    known = plex_paths_known(self.plex_db, new_paths + [replace_path])
+                    self._mark_open_upgrade(info_hash, upgrade_status="awaiting_plex")
+                if status != "pending" and not state.get("upgrade_mismatch_noted"):
+                    anchor = live_candidates[0]
+                    known = plex_paths_known(self.plex_db, new_paths + [anchor])
                     new_known = any(path_key(path) in known for path in new_paths)
-                    old_known = path_key(replace_path) in known
-                    share = plex_share_item(self.plex_db, replace_path, new_paths)
+                    old_known = path_key(anchor) in known
+                    share = plex_share_item(self.plex_db, anchor, new_paths)
                     if new_known and not old_known:
-                        notes.append(
-                            f"Upgrade for {title} is stuck: the new file is in Plex, "
-                            f"but the old library path is not. "
-                            f"Check Plex versions, then /keep {info_hash[:6]}."
-                        )
-                        self.ledger.mark(
+                        if self._mark_open_upgrade(
                             info_hash,
                             upgrade_status="awaiting_plex",
                             upgrade_mismatch_noted=True,
-                        )
+                        ):
+                            notes.append(
+                                f"Upgrade for {raw_title} is stuck: the new file is in Plex, "
+                                f"but the old library path is not. "
+                                f"Check Plex versions, then /keep {info_hash[:6]}."
+                            )
                     elif new_known and old_known and not share:
-                        notes.append(
-                            f"Upgrade for {title} is stuck: Plex has both files on "
-                            f"different items, so I cannot confirm the upgrade. "
-                            f"Merge them in Plex or /keep {info_hash[:6]}."
-                        )
-                        self.ledger.mark(
+                        if self._mark_open_upgrade(
                             info_hash,
                             upgrade_status="awaiting_plex",
                             upgrade_mismatch_noted=True,
-                        )
+                        ):
+                            notes.append(
+                                f"Upgrade for {raw_title} is stuck: Plex has both files on "
+                                f"different items, so I cannot confirm the upgrade. "
+                                f"Merge them in Plex or /keep {info_hash[:6]}."
+                            )
                     elif new_known and old_known and share:
                         measured = plex_new_height(
-                            self.plex_db, new_paths, replace_path=replace_path,
+                            self.plex_db, new_paths, replace_path=anchor,
                         )
                         if measured and measured >= self.min_height:
                             detail = (
@@ -785,53 +870,208 @@ class Importer:
                                 "Plex has not reported a usable resolution for the "
                                 "new copy yet"
                             )
-                        notes.append(
-                            f"Upgrade for {title} is stuck: both files are on the same "
-                            f"Plex item, but {detail}. "
-                            f"Wait for analysis or /keep {info_hash[:6]}."
-                        )
-                        self.ledger.mark(
+                        if self._mark_open_upgrade(
                             info_hash,
                             upgrade_status="awaiting_plex",
                             upgrade_mismatch_noted=True,
-                        )
+                        ):
+                            notes.append(
+                                f"Upgrade for {raw_title} is stuck: both files are on the same "
+                                f"Plex item, but {detail}. "
+                                f"Wait for analysis or /keep {info_hash[:6]}."
+                            )
                 continue
-            new_height = plex_new_height(
-                self.plex_db, new_paths, replace_path=replace_path,
-            ) or self.min_height
-            existing = claimed.get(old_key)
-            if existing is not None:
-                other_hash, other_height = existing
-                if new_height <= other_height:
-                    if not state.get("upgrade_note_sent"):
-                        notes.append(
-                            f"Upgrade for {title}: kept pending {other_hash[:6]} "
-                            f"({other_height}p) over {info_hash[:6]} ({new_height}p) "
-                            f"for the same old file."
-                        )
-                    self.ledger.mark(
-                        info_hash, upgrade_status="gone", upgrade_note_sent=True,
-                    )
+
+            new_height = check.new_height or self.min_height
+            old_height = state.get("replace_height") or "?"
+            if not self.auto_drop_upgrades:
+                existing = claimed.get(old_key)
+                if existing is not None:
+                    other_hash, other_height = existing
+                    if new_height <= other_height:
+                        if self._mark_open_upgrade(
+                            info_hash, upgrade_status="gone", upgrade_note_sent=True,
+                        ) and not state.get("upgrade_note_sent"):
+                            notes.append(
+                                f"Upgrade for {raw_title}: kept pending {other_hash[:6]} "
+                                f"({other_height}p) over {info_hash[:6]} ({new_height}p) "
+                                f"for the same old file."
+                            )
+                        continue
+                # Promote the new candidate first; only then retire the one it beats.
+                if not self._mark_open_upgrade(
+                    info_hash,
+                    upgrade_status="pending",
+                    new_height=new_height,
+                ):
                     continue
-                self.ledger.mark(other_hash, upgrade_status="gone")
+                if existing is not None and self._mark_open_upgrade(
+                    existing[0], upgrade_status="gone",
+                ):
+                    notes.append(
+                        f"Upgrade for {raw_title}: replaced pending {existing[0][:6]} "
+                        f"({existing[1]}p) with better {info_hash[:6]} ({new_height}p)."
+                    )
+                claimed[old_key] = (info_hash, new_height)
                 notes.append(
-                    f"Upgrade for {title}: replaced pending {other_hash[:6]} "
-                    f"({other_height}p) with better {info_hash[:6]} ({new_height}p)."
+                    f"Upgrade ready for review: {info_hash[:6]}  {shown_title} "
+                    f"({old_height}p → {new_height}p). /upgrades then /drop or /keep."
                 )
-            claimed[old_key] = (info_hash, new_height)
+                continue
+
+            # Merge against the row as read under the ledger lock at claim time,
+            # not the snapshot taken before the Plex checks.
+            try:
+                claimed_row = self.ledger.claim_upgrade_drop(info_hash, active)
+            except OSError:
+                # The ledger file could not be written; nothing was moved and the
+                # row was restored. Say so accurately instead of blaming Plex.
+                log.warning(
+                    "importer._promote_upgrades: could not save the ledger before dropping",
+                    exc_info=True,
+                )
+                note = self._once(
+                    "__upgrade_ledger_write__",
+                    "ledger_write_failed",
+                    "Could not save imports.json, so I skipped retiring an old copy "
+                    "this cycle. I will retry.",
+                )
+                if note:
+                    notes.append(note)
+                continue
+            if claimed_row is None:
+                continue
+            if (self.ledger.state("__upgrade_ledger_write__") or {}).get("status") == "ledger_write_failed":
+                self.ledger.mark("__upgrade_ledger_write__", status="ok", note="")
+            retired = retire_replaced_files(
+                check.drops,
+                new_paths,
+                self.trash_dir,
+                roots,
+                title=raw_title,
+                year=label.year if label else None,
+                # Unattended: never rely on the Recycle Bin (send2trash can delete
+                # permanently); require a trash_dir move unless explicitly opted in.
+                recycle=False if self.recycle is None else self.recycle,
+            )
+            if retired.trashed and self.library is not None:
+                self.library.forget_files([src for src, _dest in retired.trashed])
+            if retired.refresh_dirs and self.plex is not None:
+                try:
+                    self.plex.refresh_dirs(list(retired.refresh_dirs))
+                except Exception:
+                    log.warning("importer._promote_upgrades: Plex scan of old dir failed", exc_info=True)
+            if retired.failed:
+                err_text = public_error(OSError(retired.failed[0][1]))
+                if state.get("upgrade_drop_error") != err_text:
+                    notes.append(
+                        f"Upgrade for {shown_title} ({old_height}p → {new_height}p): "
+                        f"could not drop old copy yet ({err_text}). "
+                        f"Will retry next cycle, or /keep {info_hash[:6]}."
+                    )
+                if retired.trashed:
+                    notes.append(
+                        f"Upgrade for {shown_title}: {len(retired.trashed)} other old "
+                        "file(s) were already moved to the trash."
+                    )
+                    self._clear_sibling_upgrades(
+                        info_hash, [str(src) for src, _dest in retired.trashed],
+                    )
+                self.ledger.mark(
+                    info_hash,
+                    upgrade_status="pending",
+                    new_height=new_height,
+                    upgrade_drop_error=err_text,
+                    trash_paths=merge_trash_paths(claimed_row, retired.trashed) or None,
+                )
+                self._flush_quietly()
+                continue
+
+            trash_dests = merge_trash_paths(claimed_row, retired.trashed)
             self.ledger.mark(
                 info_hash,
-                upgrade_status="pending",
+                upgrade_status="trashed" if trash_dests else "gone",
                 new_height=new_height,
+                trash_path=trash_dests[0] if trash_dests else "",
+                trash_paths=trash_dests or None,
+                upgrade_drop_error=None,
             )
-            if label and label.year:
-                title = f"{title} ({label.year})"
-            old_height = state.get("replace_height") or "?"
-            notes.append(
-                f"Upgrade ready for review: {info_hash[:6]}  {title} "
-                f"({old_height}p → {new_height}p). /upgrades then /drop or /keep."
+            self._clear_sibling_upgrades(
+                info_hash,
+                [str(src) for src, _dest in retired.trashed],
             )
+            self._flush_quietly()
+            if retired.trashed:
+                all_recycled = all(
+                    dest == RECYCLE_BIN for _src, dest in retired.trashed
+                )
+                emit(
+                    "upgrade.drop",
+                    status="ok",
+                    torrent_id=info_hash[:8],
+                    auto=True,
+                    files=len(retired.trashed),
+                    old_height=old_height_hint,
+                    new_height=new_height,
+                    recycle=all_recycled,
+                )
+                if len(retired.trashed) == 1:
+                    src, dest = retired.trashed[0]
+                    where = "the Recycle Bin" if dest == RECYCLE_BIN else str(dest)
+                    summary = (
+                        f"Upgraded {shown_title} ({old_height}p → {new_height}p): "
+                        f"moved old copy ({src.name}) to {where}."
+                    )
+                else:
+                    where = (
+                        "the Recycle Bin"
+                        if all_recycled
+                        else str(retired.trashed[0][1].parent)
+                    )
+                    summary = (
+                        f"Upgraded {shown_title} ({old_height}p → {new_height}p): "
+                        f"moved {len(retired.trashed)} old episode file(s) to {where}."
+                    )
+                cleaned = [
+                    note for note in retired.settled_notes
+                    if note.startswith("Cleaned up:")
+                ]
+                if cleaned:
+                    summary = "\n".join([summary, *cleaned])
+                notes.append(summary)
         return notes
+
+    def _flush_quietly(self) -> None:
+        """Save the ledger; a locked file is retried later, never allowed to eat notes."""
+        try:
+            self.ledger.flush()
+        except OSError:
+            log.warning("importer: could not save the ledger; will retry", exc_info=True)
+
+    def _mark_open_upgrade(self, info_hash: str, **fields) -> bool:
+        """Write an upgrade status only if the row is still open (not kept/dropped)."""
+        return self.ledger.mark_upgrade_if_open(
+            info_hash,
+            {"awaiting_import", "awaiting_plex", "needs_video", "pending"},
+            **fields,
+        )
+
+    def _clear_sibling_upgrades(
+        self, winner: str, retired_paths: list[str],
+    ) -> None:
+        retired_keys = {path_key(path) for path in retired_paths if path}
+        if not retired_keys:
+            return
+        for digest, state in self.ledger.states().items():
+            if digest == winner:
+                continue
+            if state.get("upgrade_status") not in {
+                "pending", "awaiting_import", "awaiting_plex", "needs_video",
+            }:
+                continue
+            other_paths = candidate_replace_paths(state)
+            if other_paths and all(path_key(path) in retired_keys for path in other_paths):
+                self.ledger.mark(digest, upgrade_status="gone")
 
     def _upgrade_owner_note(self, info_hash: str, title: str, fields: dict) -> str | None:
         status = fields.get("upgrade_status")
@@ -920,11 +1160,57 @@ class Importer:
             "request.transferred", info_hash, state, transfer_ms=max(0, int(transfer_ms)),
         )
 
+    def _arrival_paths(self, state: dict, roots) -> list[str]:
+        """Paths to check in Plex: copy-time files, or the same names after a shelf move."""
+        recorded: list[str] = []
+        missing_names: set[str] = set()
+        for raw in state.get("insight_paths") or []:
+            path = Path(str(raw))
+            if path.is_symlink() or not under_roots(path, roots):
+                continue
+            recorded.append(str(path))
+            if not path.exists():
+                missing_names.add(path.name.casefold())
+        if not missing_names:
+            return recorded
+        found = [path for path in recorded if Path(path).exists()]
+        relocated: dict[str, list[str]] = {name: [] for name in missing_names}
+        for root in roots:
+            folder = Path(root)
+            if folder.is_symlink() or not under_roots(folder, roots):
+                continue
+            for raw_video in _videos_under(folder, roots, limit=100_000):
+                video = Path(raw_video)
+                name = video.name.casefold()
+                if name not in relocated:
+                    continue
+                if video.is_symlink() or not under_roots(video, roots):
+                    continue
+                relocated[name].append(str(video))
+        seen = {path_key(path) for path in found}
+        for name in missing_names:
+            matches = []
+            for path in relocated.get(name) or []:
+                key = path_key(path)
+                if key in seen or key in {path_key(item) for item in matches}:
+                    continue
+                matches.append(path)
+            # A rename or a second copy with the same name is ambiguous.
+            if len(matches) != 1:
+                return []
+            seen.add(path_key(matches[0]))
+            found.append(matches[0])
+        if len(found) != len(recorded):
+            return []
+        return found
+
     def _note_plex_arrivals(self) -> None:
         """Stamp a request once every file this import wrote is in the Plex DB.
 
-        Only the paths recorded at copy time count. An older episode already
-        sitting in the same season folder must not look like this request arrived.
+        Copy-time paths count first. If a later shelf move relocated the same
+        filename under the recorded dest, that new path counts too. An older
+        episode already sitting in the same season folder must not look like
+        this request arrived.
         """
         if self.plex_db is None or not self.plex_db.exists():
             return
@@ -936,12 +1222,7 @@ class Importer:
         for digest, state in self.ledger.states().items():
             if state.get("plex_seen_at") or not state.get("requested_at") or not state.get("copied_at"):
                 continue
-            videos = []
-            for raw in state.get("insight_paths") or []:
-                path = Path(str(raw))
-                if path.is_symlink() or not under_roots(path, roots):
-                    continue
-                videos.append(str(path))
+            videos = self._arrival_paths(state, roots)
             if not videos:
                 continue
             pending.append((digest, state, videos))
@@ -965,11 +1246,13 @@ class Importer:
         Uses a fresh Deluge list so removals and new magnets from this cycle
         are included. A torrent that is gone and not on disk is not in flight.
         """
+        torrents = []
+        deluge_ok = True
         try:
             torrents = self.deluge.list_torrents()
         except Exception as exc:
-            log.warning("backlog gauge skipped: %s", public_error(exc))
-            return
+            log.warning("backlog gauge skipped Deluge list: %s", public_error(exc))
+            deluge_ok = False
         live = {str(getattr(item, "hash", "") or "").lower() for item in torrents}
         downloading = 0
         awaiting_plex = 0
@@ -978,12 +1261,45 @@ class Importer:
                 continue
             if state.get("status") == "failed":
                 continue
-            if state.get("copied_at") or state.get("status") in {"copied", "imported"}:
+            if state.get("copied_at"):
                 awaiting_plex += 1
                 continue
-            if digest.lower() in live:
+            if deluge_ok and digest.lower() in live:
                 downloading += 1
-        record_backlog(downloading=downloading, awaiting_plex=awaiting_plex)
+        if deluge_ok:
+            record_backlog(downloading=downloading, awaiting_plex=awaiting_plex)
+        else:
+            record_awaiting_plex(awaiting_plex)
+            return
+        totals = {"active": 0, "queued": 0, "done": 0}
+        active_titles: list[str] = []
+        queued_titles: list[str] = []
+        done_titles: list[str] = []
+        for item in torrents:
+            kind = _torrent_bucket(item)
+            totals[kind] = totals.get(kind, 0) + 1
+            title = _torrent_title(item)
+            if not title:
+                continue
+            if kind == "active" and len(active_titles) < 20:
+                active_titles.append(title)
+            elif kind == "queued" and len(queued_titles) < 20:
+                queued_titles.append(title)
+            elif kind == "done" and len(done_titles) < 20:
+                done_titles.append(title)
+        record_deluge(active=totals["active"], queued=totals["queued"], done=totals["done"])
+        emit(
+            "queue.snapshot",
+            status="ok",
+            active=totals["active"],
+            queued=totals["queued"],
+            done=totals["done"],
+            downloading=downloading,
+            awaiting_plex=awaiting_plex,
+            active_titles=active_titles or None,
+            queued_titles=queued_titles or None,
+            done_titles=done_titles or None,
+        )
 
     def _emit_stage(self, event: str, info_hash: str, state: dict, **extra) -> None:
         label = self.ledger.label(info_hash)
@@ -1015,6 +1331,24 @@ class Importer:
             self.notify("\n\n".join(notes))
         except Exception as exc:
             log.warning("owner notification failed: %s", type(exc).__name__)
+
+
+def _torrent_bucket(item) -> str:
+    progress = float(getattr(item, "progress", 0) or 0)
+    state = str(getattr(item, "state", "") or "")
+    if not state and progress <= 0:
+        return "queued"
+    return bucket(type("BucketView", (), {"progress": progress, "state": state})())
+
+
+def _torrent_title(item) -> str:
+    name = _one_line(redact_paths(str(getattr(item, "name", "") or "")), limit=120)
+    if not name:
+        return ""
+    progress = getattr(item, "progress", None)
+    short = str(getattr(item, "hash", "") or "")[:6]
+    bits = [part for part in (short, f"{float(progress):.0f}%" if progress is not None else "", name) if part]
+    return " ".join(bits)
 
 
 def _one_line(text: str, limit: int = 80) -> str:
@@ -1115,6 +1449,15 @@ def _free_bytes(path: Path) -> int:
     import shutil
 
     return shutil.disk_usage(path).free
+
+
+def _non_symlink_under_roots(path: Path, roots) -> bool:
+    try:
+        if stat.S_ISLNK(path.lstat().st_mode):
+            return under_roots(path.parent, roots)
+    except OSError:
+        pass
+    return under_roots(path, roots)
 
 
 def _is_sample_or_trailer(stem: str) -> bool:

@@ -2597,8 +2597,8 @@ def _unique(paths: list[Path]) -> list[Path]:
 
 
 def upgrade_replace_paths(states: dict[str, dict]) -> set[str]:
-    """Paths currently claimed by the import upgrade review flow."""
-    active = {"pending", "awaiting_import", "awaiting_plex", "needs_video"}
+    """Paths currently claimed by the import upgrade flow."""
+    active = {"pending", "awaiting_import", "awaiting_plex", "needs_video", "trashing"}
     found = set()
     for state in states.values():
         if state.get("upgrade_status") not in active:
@@ -2606,4 +2606,7 @@ def upgrade_replace_paths(states: dict[str, dict]) -> set[str]:
         replace = state.get("replace_path")
         if replace:
             found.add(path_key(replace))
+        for item in state.get("replace_paths") or ():
+            if item:
+                found.add(path_key(item))
     return found

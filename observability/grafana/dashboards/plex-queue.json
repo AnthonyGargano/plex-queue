@@ -7,175 +7,404 @@
   "links": [],
   "panels": [
     {
-      "title": "Requests",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        {
-          "expr": "sum(increase(plex_queue_requests_total[$__range]))",
-          "legendFormat": "requests"
-        }
-      ],
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Now",
+      "type": "row"
     },
     {
-      "title": "Queued",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } } },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 2,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "sum(increase(plex_queue_requests_total{outcome=\"queued\"}[$__range]))",
+          "expr": "last_over_time(plex_queue_deluge_torrents{bucket=\"queued\"}[20m]) or vector(0)",
           "legendFormat": "queued"
         }
       ],
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Queued in Deluge",
+      "type": "stat"
     },
     {
-      "title": "Downloading",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "orange", "value": null }] } } },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 3,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "plex_queue_requests_backlog{stage=\"downloading\"}",
+          "expr": "last_over_time(plex_queue_deluge_torrents{bucket=\"active\"}[20m]) or last_over_time(plex_queue_requests_backlog{stage=\"downloading\"}[20m]) or vector(0)",
           "legendFormat": "downloading"
         }
       ],
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Downloading",
+      "type": "stat"
     },
     {
-      "title": "Waiting on Plex",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } } },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 4,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "plex_queue_requests_backlog{stage=\"awaiting_plex\"}",
+          "expr": "last_over_time(plex_queue_deluge_torrents{bucket=\"done\"}[20m]) or vector(0)",
+          "legendFormat": "done"
+        }
+      ],
+      "title": "Finished in Deluge",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] } } },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 5,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "last_over_time(plex_queue_requests_backlog{stage=\"awaiting_plex\"}[20m]) or vector(0)",
           "legendFormat": "awaiting"
         }
       ],
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Waiting on Plex",
+      "type": "stat"
     },
     {
-      "title": "Already owned / nothing new",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 6,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [
         {
-          "expr": "sum(increase(plex_queue_requests_total{outcome=~\"already_have|already_downloading|nothing\"}[$__range]))",
+          "expr": "sum(increase(plex_queue_events_total{event=\"request.on_plex\"}[$__range])) or vector(0)",
+          "legendFormat": "on plex"
+        }
+      ],
+      "title": "Arrived in Plex",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } } },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 7,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(count_over_time({service_name=\"plex-queue\"} |~ \"\\\"status\\\":\\\"(fail|failed|error|partial)\\\"|^(WARNING|ERROR|CRITICAL) \" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "title": "Errors",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 8,
+      "title": "Queue and downloads",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "last_over_time(plex_queue_deluge_torrents[20m])",
+          "legendFormat": "{{bucket}}"
+        },
+        {
+          "expr": "last_over_time(plex_queue_requests_backlog[20m])",
+          "legendFormat": "{{stage}}"
+        }
+      ],
+      "title": "Deluge buckets and request backlog",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "id": 10,
+      "targets": [
+        {
+          "expr": "sum by (event) (increase(plex_queue_events_total{event=~\"request.queued|request.downloaded|request.transferred|request.on_plex\"}[1h]))",
+          "legendFormat": "{{event}}"
+        }
+      ],
+      "title": "Pipeline: queued → downloaded → disk → Plex",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 14 },
+      "id": 11,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |= \"\\\"event\\\":\\\"queue.snapshot\\\"\" | json | line_format \"active={{.active}} queued={{.queued}} done={{.done}} downloading={{.downloading}} awaiting_plex={{.awaiting_plex}} | now: {{.active_titles}} | wait: {{.queued_titles}}\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Latest queue snapshots",
+      "type": "logs"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 14 },
+      "id": 12,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |= \"\\\"event\\\":\\\"request.queued\\\"\" | json | line_format \"{{.requester}}  {{.title}}  {{.kind}}  {{.torrent_id}}\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Queued requests",
+      "type": "logs"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 14 },
+      "id": 13,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |= \"\\\"event\\\":\\\"request.downloaded\\\"\" | json | line_format \"{{.requester}}  {{.title}}  {{.torrent_id}}  {{.duration_ms}}ms\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Downloads finished",
+      "type": "logs"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "id": 14,
+      "title": "Completed",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "id": 15,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |= \"\\\"event\\\":\\\"request.transferred\\\"\" | json | line_format \"{{.requester}}  {{.title}}  {{.torrent_id}}  copy {{.transfer_ms}}ms  total {{.duration_ms}}ms\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Copied onto the library drives",
+      "type": "logs"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "id": 16,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |= \"\\\"event\\\":\\\"request.on_plex\\\"\" | json | line_format \"{{.requester}}  {{.title}}  {{.torrent_id}}  {{.duration_ms}}ms\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Confirmed in Plex",
+      "type": "logs"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
+      "id": 17,
+      "title": "Requests",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 32 },
+      "id": 18,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(increase(plex_queue_requests_total[$__range])) or vector(0)",
+          "legendFormat": "requests"
+        }
+      ],
+      "title": "Requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 32 },
+      "id": 19,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(increase(plex_queue_requests_total{outcome=\"queued\"}[$__range])) or vector(0)",
+          "legendFormat": "queued"
+        }
+      ],
+      "title": "Requests that queued",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 4, "w": 8, "x": 8, "y": 32 },
+      "id": 20,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(increase(plex_queue_requests_total{outcome=~\"already_have|already_downloading|nothing\"}[$__range])) or vector(0)",
           "legendFormat": "no queue"
         }
       ],
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Already owned / nothing new",
+      "type": "stat"
     },
     {
-      "title": "Requests by outcome",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 32 },
+      "id": 21,
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(increase(plex_queue_requests_total{outcome=~\"error|lookup_failed|limited|clarify|need_input\"}[$__range])) or vector(0)",
+          "legendFormat": "blocked"
+        }
+      ],
+      "title": "Requests that did not queue",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 22,
       "targets": [
         {
           "expr": "sum by (outcome) (increase(plex_queue_requests_total[1h]))",
           "legendFormat": "{{outcome}}"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Requests by outcome",
+      "type": "timeseries"
     },
     {
-      "title": "Who is requesting",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 23,
       "targets": [
         {
           "expr": "sum by (requester) (increase(plex_queue_requests_total[1h]))",
           "legendFormat": "{{requester}}"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "short" } }
+      "title": "Who is requesting",
+      "type": "timeseries"
     },
     {
-      "title": "Time from request to download, disk, and Plex",
-      "description": "Elapsed since the request. Download is when Deluge finishes. Disk is when the copy lands. Plex is when the file shows up in the Plex database.",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 12 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 44 },
+      "id": 24,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} | json | event=\"request\" | line_format \"{{.outcome}}  {{.requester}}  {{.title}}  {{.kind}}  {{.duration_ms}}ms\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "What was requested",
+      "type": "logs"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 53 },
+      "id": 25,
+      "title": "Errors and background work",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 54 },
+      "id": 26,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |~ \"\\\"status\\\":\\\"(fail|failed|error|partial)\\\"|\\\"event\\\":\\\"bot.error\\\"\"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Failed events",
+      "type": "logs"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 54 },
+      "id": 27,
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending" },
+      "targets": [
+        {
+          "expr": "{service_name=\"plex-queue\"} |~ \"^(WARNING|ERROR|CRITICAL) \"",
+          "queryType": "range"
+        }
+      ],
+      "title": "Bot warnings and errors",
+      "type": "logs"
+    },
+    {
       "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 63 },
+      "id": 28,
+      "targets": [
+        {
+          "expr": "sum by (status) (increase(plex_queue_import_cycles_total[1h])) or sum by (status) (increase(plex_queue_events_total{event=\"import.cycle\"}[1h]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "title": "Import cycles",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 63 },
+      "id": 29,
+      "targets": [
+        {
+          "expr": "sum by (status) (increase(plex_queue_tidy_applies_total[1h]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "title": "Tidy applies",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "description": "Elapsed since the request. Download is when Deluge finishes. Disk is when the copy lands. Plex is when the file shows up in the Plex database.",
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 63 },
+      "id": 30,
       "targets": [
         {
           "expr": "histogram_quantile(0.95, sum by (le, operation) (increase(plex_queue_operation_duration_milliseconds_bucket{operation=~\"request.downloaded|request.transferred|request.on_plex\"}[$__range])))",
           "legendFormat": "{{operation}}"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "ms" } }
-    },
-    {
-      "title": "Bot reply time (p95)",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 12 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(plex_queue_operation_duration_milliseconds_bucket{operation=\"request\"}[15m])))",
-          "legendFormat": "reply"
-        }
-      ],
-      "fieldConfig": { "defaults": { "unit": "ms" } }
-    },
-    {
-      "title": "What was requested, and when it moved",
-      "type": "logs",
-      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 20 },
-      "datasource": { "type": "loki", "uid": "loki" },
-      "targets": [
-        {
-          "expr": "{service_name=\"plex-queue\"} |~ \"\\\"event\\\":\\\"request\" | json | line_format \"{{.event}} {{.requester}} {{.title}} {{.outcome}} {{.kind}} {{.duration_ms}}ms\"",
-          "queryType": "range"
-        }
-      ]
-    },
-    {
-      "title": "Import cycles",
-      "type": "timeseries",
-      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 30 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        {
-          "expr": "sum by (status) (increase(plex_queue_import_cycles_total[1h]))",
-          "legendFormat": "{{status}}"
-        }
-      ]
-    },
-    {
-      "title": "Tidy applies",
-      "type": "timeseries",
-      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 30 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        {
-          "expr": "sum by (status) (increase(plex_queue_tidy_applies_total[1h]))",
-          "legendFormat": "{{status}}"
-        }
-      ]
-    },
-    {
-      "title": "Failures",
-      "type": "logs",
-      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 30 },
-      "datasource": { "type": "loki", "uid": "loki" },
-      "targets": [
-        {
-          "expr": "{service_name=\"plex-queue\"} |~ \"\\\"status\\\":\\\"(fail|failed|error|partial)\\\"\"",
-          "queryType": "range"
-        }
-      ]
+      "title": "Time from request to download, disk, and Plex",
+      "type": "timeseries"
     }
   ],
   "schemaVersion": 39,
@@ -185,5 +414,5 @@
   "timezone": "browser",
   "title": "plex-queue",
   "uid": "plex-queue-otel",
-  "version": 2
+  "version": 3
 }

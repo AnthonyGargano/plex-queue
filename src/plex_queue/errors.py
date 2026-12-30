@@ -4,12 +4,12 @@ import re
 
 _SENSITIVE_PATH = re.compile(
     r"(?i)(?:"
-    r"/home/[^\s\"']+"
-    r"|/Users/[^\s\"']+"
-    r"|/(?:mnt|media|Volumes)/[^\s\"']+"
-    r"|[A-Za-z]:[/\\][^\s\"']+"
-    r"|\\\\[^\s\"']+"
-    r"|\.ssh/[^\s\"']+"
+    r"/home/[^\"'\n:]+"
+    r"|/Users/[^\"'\n:]+"
+    r"|/(?:mnt|media|Volumes)/[^\"'\n:]+"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[/\\][^\"'\n:]+"
+    r"|\\\\[^\"'\n:]+"
+    r"|\.ssh/[^\"'\n:]+"
     r")"
 )
 

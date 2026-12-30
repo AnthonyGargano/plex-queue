@@ -41,3 +41,5 @@ The Windows Scheduled Task does **not** start Docker. Bring the stack up separat
 ## Signal path
 
 `plex-queue` → OTLP → Collector → **Kafka** topics `otel-traces` / `otel-metrics` / `otel-logs` **and** Prometheus / Loki / Tempo → Grafana.
+
+The provisioned **plex-queue** dashboard shows Deluge queued / downloading / finished counts, titles still moving, completed imports, request outcomes, and errors (`bot.error`, failed tidy/import events, and redacted WARNING+ logs). Restart the bot after pulling telemetry changes so the new gauges and snapshots start exporting.

@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> None:
 
     # Windowless task: keep handled errors and tracebacks in data/plex-queue.log.
     setup_file_logging(config.data_dir, secret_values(config))
+    from plex_queue.events import set_event_secrets
+
+    set_event_secrets(secret_values(config))
     install_excepthooks()
     address = GuestAddress(config.ssh_host)
     host = DownloadHost(config, address)
@@ -98,6 +101,7 @@ def main(argv: list[str] | None = None) -> None:
         endpoint=config.otel_endpoint,
         service_name=config.otel_service_name,
         service_version=__version__,
+        secrets=secret_values(config),
     )
     library = Library(config.plex_db, list(config.roots))
     deluge = Deluge(config, address)
@@ -174,6 +178,8 @@ def main(argv: list[str] | None = None) -> None:
         buckets=config.tidy_buckets,
         subs_worker=subs_worker,
         tidy_auto=_tidy_auto_hook if config.tidy_auto else None,
+        trash_dir=config.trash_dir,
+        auto_drop_upgrades=config.auto_drop_upgrades,
     )
     app = build_application(
         config, service, access, importer, address, subs_worker=subs_worker, host=host,

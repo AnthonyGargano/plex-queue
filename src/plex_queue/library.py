@@ -104,6 +104,18 @@ class Library:
                 self.copies.append(copy_from_file(video))
                 known.add(key)
 
+    def forget_files(self, paths: list[Path] | tuple[Path, ...]) -> None:
+        """Evict retired library files from the in-memory index without a walk."""
+        if not paths:
+            return
+        retired = {_key(str(path)) for path in paths}
+        with self._lock:
+            if not self.loaded:
+                return
+            self.copies = [
+                copy for copy in self.copies if _key(copy.path) not in retired
+            ]
+
     def _refresh_unlocked(self, include_disk: bool = True) -> None:
         copies: list[Copy] = []
         notes: list[str] = []
