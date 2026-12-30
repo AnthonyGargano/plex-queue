@@ -109,7 +109,9 @@ When someone else queues a title, you get a message here: new, or replacing a lo
 
 class Limiter:
     def __init__(self) -> None:
-        self._hits: dict[int, list[float]] = defaultdict(list)
+        # Keep reservation identity independent of the clock (multiple requests
+        # can arrive in the same tick). Each entry holds its whole cost.
+        self._hits: dict[int, list[tuple[object, float, int]]] = defaultdict(list)
         # Request budgets are checked from worker threads as well as the event loop.
         self._lock = threading.Lock()
 
@@ -118,37 +120,38 @@ class Limiter:
 
     def reserve(
         self, user_id: int, limit: int, window: int = 3600, cost: int = 1,
-    ) -> float | None:
+    ) -> object | None:
         """Record hit(s) if they fit. Returns a token for ``refund``, or None if full."""
-        now = time.monotonic()
         with self._lock:
-            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
+            now = time.monotonic()
+            recent = [hit for hit in self._hits[user_id] if now - hit[1] < window]
             need = max(1, int(cost))
-            if len(recent) + need > limit:
+            if sum(hit[2] for hit in recent) + need > limit:
                 self._hits[user_id] = recent
                 return None
-            recent.extend([now] * need)
+            token = object()
+            recent.append((token, now, need))
             self._hits[user_id] = recent
-            return now
+            return token
 
-    def refund(self, user_id: int, token: float) -> None:
-        """Give back exactly the hit that ``reserve`` recorded (by its token).
+    def refund(self, user_id: int, token: object) -> None:
+        """Give back only the reservation identified by this token, once.
 
-        A hit that already aged out of the window is simply gone. Other in-flight
-        hits for the same user are never touched.
+        A reservation that already aged out of the window is simply gone.
+        Other in-flight reservations for the same user are never touched.
         """
         with self._lock:
             hits = self._hits.get(user_id)
-            if hits and token in hits:
-                hits.remove(token)
+            if hits:
+                self._hits[user_id] = [hit for hit in hits if hit[0] is not token]
 
     def available(self, user_id: int, limit: int, window: int = 3600) -> int:
         """How many more hits fit in the window (without recording any)."""
-        now = time.monotonic()
         with self._lock:
-            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
+            now = time.monotonic()
+            recent = [hit for hit in self._hits[user_id] if now - hit[1] < window]
             self._hits[user_id] = recent
-            return max(0, limit - len(recent))
+            return max(0, limit - sum(hit[2] for hit in recent))
 
 
 LOOKUP_BUSY = "You're sending requests very quickly. Try again in a few minutes."
