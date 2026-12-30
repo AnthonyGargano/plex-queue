@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> None:
 
     # Windowless task: keep handled errors and tracebacks in data/plex-queue.log.
     setup_file_logging(config.data_dir, secret_values(config))
+    from plex_queue.events import set_event_secrets
+
+    set_event_secrets(secret_values(config))
     install_excepthooks()
     address = GuestAddress(config.ssh_host)
     host = DownloadHost(config, address)

@@ -414,31 +414,18 @@ def _pinned_public_ip(host: str, port: int) -> str:
     if ip is not None:
         _reject_special(ip, host)
         return str(ip)
+    from plex_queue.public_dns import PublicDnsError, resolve_public_ip
+
     try:
-        answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise urllib.error.URLError(f"OpenSubtitles host could not be resolved: {host}") from exc
-    for entry in answers:
-        address = entry[4][0]
-        try:
-            candidate = ipaddress.ip_address(address)
-        except ValueError:
-            log.debug("opensubtitles._pinned_public_ip: handled ValueError", exc_info=True)
-            continue
-        _reject_special(candidate, f"{host} -> {address}")
-        return address
-    raise urllib.error.URLError(f"OpenSubtitles host could not be resolved: {host}")
+        return resolve_public_ip(host, port)
+    except PublicDnsError as exc:
+        raise urllib.error.URLError(f"OpenSubtitles {exc}") from exc
 
 
 def _reject_special(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, detail: str) -> None:
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    ):
+    from plex_queue.public_dns import is_special_ip
+
+    if is_special_ip(ip):
         raise urllib.error.URLError(
             f"OpenSubtitles must not target a private or special IP: {detail}"
         )

@@ -7,7 +7,12 @@ import yaml
 
 from plex_queue import config as config_mod
 from plex_queue.events import emit
-from plex_queue.otel_setup import setup_otel, shutdown_otel, validate_otel_endpoint
+from plex_queue.otel_setup import (
+    _otlp_insecure,
+    setup_otel,
+    shutdown_otel,
+    validate_otel_endpoint,
+)
 
 
 def test_validate_otel_endpoint_loopback_only(monkeypatch):
@@ -33,6 +38,30 @@ def test_validate_otel_endpoint_loopback_only(monkeypatch):
         validate_otel_endpoint("http://user:pass@127.0.0.1:4317")
 
 
+def test_private_otel_host_returns_pinned_ip(monkeypatch):
+    from plex_queue.otel_setup import _private_otel_host
+
+    monkeypatch.setattr(
+        "plex_queue.config.download_host_is_this_pc",
+        lambda host, unresolved_is_unsafe=False: False,
+    )
+    monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
+    monkeypatch.setattr(
+        "plex_queue.otel_setup.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("192.168.50.133", port))],
+    )
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], True))
+    assert _private_otel_host("xtern") == "192.168.50.133"
+
+
+def test_otlp_insecure_follows_url_scheme():
+    assert _otlp_insecure("http://127.0.0.1:4317") is True
+    assert _otlp_insecure("http://192.168.50.133:4317") is True
+    assert _otlp_insecure("https://192.168.50.133:4317") is False
+
+
 def test_validate_otel_endpoint_allows_private_collector(monkeypatch):
     monkeypatch.setattr(
         "plex_queue.config.download_host_is_this_pc",
@@ -40,7 +69,77 @@ def test_validate_otel_endpoint_allows_private_collector(monkeypatch):
     )
     monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
     assert validate_otel_endpoint("http://192.168.50.133:4317") == "http://192.168.50.133:4317"
+    assert validate_otel_endpoint("https://192.168.50.133:4317") == "https://192.168.50.133:4317"
     assert validate_otel_endpoint("http://100.68.195.34:4317") == "http://100.68.195.34:4317"
+
+
+def test_validate_otel_endpoint_rejects_vpn_rewritten_public_host(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        "plex_queue.config.download_host_is_this_pc",
+        lambda host, unresolved_is_unsafe=False: False,
+    )
+    monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
+    monkeypatch.setattr(
+        "plex_queue.otel_setup.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("10.0.1.112", port))],
+    )
+    monkeypatch.setattr(
+        public_dns, "_doh_public_addresses", lambda host: (["104.21.62.171"], True),
+    )
+    with pytest.raises(ValueError, match="private or Tailscale"):
+        validate_otel_endpoint("http://example.com:4317")
+
+
+def test_validate_otel_endpoint_keeps_lan_name_when_doh_is_down(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        "plex_queue.config.download_host_is_this_pc",
+        lambda host, unresolved_is_unsafe=False: False,
+    )
+    monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
+    monkeypatch.setattr(
+        "plex_queue.otel_setup.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("192.168.50.133", port))],
+    )
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], False))
+    assert validate_otel_endpoint("http://xtern:4317") == "http://192.168.50.133:4317"
+
+
+def test_validate_otel_endpoint_rejects_vpn_range_when_doh_is_down(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        "plex_queue.config.download_host_is_this_pc",
+        lambda host, unresolved_is_unsafe=False: False,
+    )
+    monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
+    monkeypatch.setattr(
+        "plex_queue.otel_setup.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("10.0.1.112", port))],
+    )
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], False))
+    with pytest.raises(ValueError, match="did not resolve"):
+        validate_otel_endpoint("http://example.com:4317")
+
+
+def test_validate_otel_endpoint_allows_private_hostname(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        "plex_queue.config.download_host_is_this_pc",
+        lambda host, unresolved_is_unsafe=False: False,
+    )
+    monkeypatch.setattr("plex_queue.config._address_is_this_pc", lambda address, local=None: False)
+    monkeypatch.setattr(
+        "plex_queue.otel_setup.socket.getaddrinfo",
+        lambda host, port, type=0: [(0, 0, 0, "", ("192.168.50.133", port))],
+    )
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], True))
+    assert validate_otel_endpoint("https://xtern:4317") == "https://xtern:4317"
+    assert validate_otel_endpoint("http://xtern:4317") == "http://192.168.50.133:4317"
 
 
 def test_validate_otel_endpoint_rejects_public_and_this_pc(monkeypatch):
@@ -97,6 +196,60 @@ def test_otel_attrs_strips_sensitive_and_nested_dicts():
     assert "token" not in attrs
     assert "access_token" not in attrs
     assert "nested" not in attrs
+
+
+def test_warning_handler_redacts_secrets_and_skips_events():
+    import logging
+
+    from plex_queue.otel_setup import _redacting_otel_handler
+
+    captured: list[str] = []
+
+    class FakeInner(logging.Handler):
+        def __init__(self, level=logging.WARNING, logger_provider=None):
+            super().__init__(level)
+            self.logger_provider = logger_provider
+
+        def emit(self, record):
+            captured.append((record.getMessage(), record.pathname, record.filename))
+
+    handler = _redacting_otel_handler(
+        FakeInner, logger_provider=None, secrets=("super-secret-value",),
+    )
+    warn = logging.LogRecord(
+        "plex_queue.search",
+        logging.WARNING,
+        __file__,
+        1,
+        "token super-secret-value failed at E:\\TV Shows\\Film.mkv",
+        None,
+        None,
+    )
+    event = logging.LogRecord(
+        "plex_queue.events",
+        logging.WARNING,
+        __file__,
+        1,
+        '{"event":"request"}',
+        None,
+        None,
+    )
+    try:
+        raise OSError(r"disk failed under E:\TV Shows\Film.mkv secret super-secret-value")
+    except OSError:
+        warn.exc_info = __import__("sys").exc_info()
+    handler.handle(warn)
+    handler.handle(event)
+    assert len(captured) == 1
+    message, pathname, filename = captured[0]
+    assert message.startswith("WARNING plex_queue.search: token [redacted] failed at [path]")
+    assert "E:\\TV Shows" not in message
+    assert "Film.mkv" not in message
+    assert "disk failed" in message
+    assert "super-secret-value" not in message
+    assert pathname == warn.filename
+    assert filename == warn.filename
+    assert "\\" not in pathname and "/" not in pathname
 
 
 def test_setup_otel_disabled_is_noop():

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `otel.endpoint` may point at a private LAN or Tailscale collector, not only loopback. Public addresses and this PC are still refused.
+- Search, OpenSubtitles, and startup checks keep working when a VPN answers public hostnames with `10.x` addresses. The name is confirmed over DNS-over-HTTPS and the HTTPS client dials the public IP. Literal private IPs stay refused.
+- Grafana can follow Deluge queued/active/done counts, request pipeline stages, and redacted WARNING+ bot errors. Import cycles publish a `queue.snapshot` event, and backlog gauges stay fresh between the 10-minute import ticks. Event fields and exported warnings scrub secrets and Windows library paths, including names with spaces, without treating `https://` URLs as paths.
+- `otel.endpoint` may point at a private LAN or Tailscale collector, not only loopback. Public addresses and this PC are still refused, including public names that a VPN rewrites to `10.x`.
 - SSH tunnels no longer treat another process's local Deluge/Jackett forwards as their own. A leftover or partial tunnel is refused, and a new tunnel is ready only when this process's SSH session owns the local listen ports.
 - Download host is configurable as `local`, `hyperv`, or `ssh`. Legacy `vm:` + `deluge.ssh:` still loads as Hyper-V. `python -m plex_queue setup` and `configure download` can retarget the host after confirming the SSH fingerprint. Configure matches pinned fingerprints to the exact host, and SSH download hosts that resolve to this PC, including IPv4-mapped loopback, are refused.
 - Live Plex DB reads use a WAL-aware read-only connection with busy timeout and short retries, instead of `immutable=1` (which ignored the WAL and often looked “malformed” while Plex was writing). Import upgrade/index skip notices ping once per outage, not every 10-minute cycle.

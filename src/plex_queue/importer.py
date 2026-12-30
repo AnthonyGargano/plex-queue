@@ -14,7 +14,7 @@ from plex_queue.events import duration_ms, emit, timed
 from plex_queue.fetch import TransferError
 from plex_queue.ledger import elapsed_ms, upgrade_claim_is_stale, utc_now_iso
 from plex_queue.models import bucket, pick_for_removal
-from plex_queue.otel_setup import record_backlog, record_deluge
+from plex_queue.otel_setup import record_awaiting_plex, record_backlog, record_deluge
 from plex_queue.place import (
     SUBTITLE_EXTENSIONS,
     Label,
@@ -166,9 +166,11 @@ class Importer:
             if not local_notes:
                 log.info("import skipped; %s is not reachable", self.vm_name)
                 emit("import.cycle", status="skip", reason="vm_unreachable")
+                self._note_plex_arrivals()
                 self._publish_backlog()
                 return []
             emit("import.cycle", status="ok", notes=len(local_notes), reason="local_upgrades_only")
+            self._note_plex_arrivals()
             self._publish_backlog()
             return local_notes
         finished, hashes = self.deluge.snapshot()
@@ -1158,11 +1160,57 @@ class Importer:
             "request.transferred", info_hash, state, transfer_ms=max(0, int(transfer_ms)),
         )
 
+    def _arrival_paths(self, state: dict, roots) -> list[str]:
+        """Paths to check in Plex: copy-time files, or the same names after a shelf move."""
+        recorded: list[str] = []
+        missing_names: set[str] = set()
+        for raw in state.get("insight_paths") or []:
+            path = Path(str(raw))
+            if path.is_symlink() or not under_roots(path, roots):
+                continue
+            recorded.append(str(path))
+            if not path.exists():
+                missing_names.add(path.name.casefold())
+        if not missing_names:
+            return recorded
+        found = [path for path in recorded if Path(path).exists()]
+        relocated: dict[str, list[str]] = {name: [] for name in missing_names}
+        for root in roots:
+            folder = Path(root)
+            if folder.is_symlink() or not under_roots(folder, roots):
+                continue
+            for raw_video in _videos_under(folder, roots, limit=100_000):
+                video = Path(raw_video)
+                name = video.name.casefold()
+                if name not in relocated:
+                    continue
+                if video.is_symlink() or not under_roots(video, roots):
+                    continue
+                relocated[name].append(str(video))
+        seen = {path_key(path) for path in found}
+        for name in missing_names:
+            matches = []
+            for path in relocated.get(name) or []:
+                key = path_key(path)
+                if key in seen or key in {path_key(item) for item in matches}:
+                    continue
+                matches.append(path)
+            # A rename or a second copy with the same name is ambiguous.
+            if len(matches) != 1:
+                return []
+            seen.add(path_key(matches[0]))
+            found.append(matches[0])
+        if len(found) != len(recorded):
+            return []
+        return found
+
     def _note_plex_arrivals(self) -> None:
         """Stamp a request once every file this import wrote is in the Plex DB.
 
-        Only the paths recorded at copy time count. An older episode already
-        sitting in the same season folder must not look like this request arrived.
+        Copy-time paths count first. If a later shelf move relocated the same
+        filename under the recorded dest, that new path counts too. An older
+        episode already sitting in the same season folder must not look like
+        this request arrived.
         """
         if self.plex_db is None or not self.plex_db.exists():
             return
@@ -1174,12 +1222,7 @@ class Importer:
         for digest, state in self.ledger.states().items():
             if state.get("plex_seen_at") or not state.get("requested_at") or not state.get("copied_at"):
                 continue
-            videos = []
-            for raw in state.get("insight_paths") or []:
-                path = Path(str(raw))
-                if path.is_symlink() or not under_roots(path, roots):
-                    continue
-                videos.append(str(path))
+            videos = self._arrival_paths(state, roots)
             if not videos:
                 continue
             pending.append((digest, state, videos))
@@ -1203,11 +1246,13 @@ class Importer:
         Uses a fresh Deluge list so removals and new magnets from this cycle
         are included. A torrent that is gone and not on disk is not in flight.
         """
+        torrents = []
+        deluge_ok = True
         try:
             torrents = self.deluge.list_torrents()
         except Exception as exc:
-            log.warning("backlog gauge skipped: %s", public_error(exc))
-            return
+            log.warning("backlog gauge skipped Deluge list: %s", public_error(exc))
+            deluge_ok = False
         live = {str(getattr(item, "hash", "") or "").lower() for item in torrents}
         downloading = 0
         awaiting_plex = 0
@@ -1216,12 +1261,16 @@ class Importer:
                 continue
             if state.get("status") == "failed":
                 continue
-            if state.get("copied_at") or state.get("status") in {"copied", "imported"}:
+            if state.get("copied_at"):
                 awaiting_plex += 1
                 continue
-            if digest.lower() in live:
+            if deluge_ok and digest.lower() in live:
                 downloading += 1
-        record_backlog(downloading=downloading, awaiting_plex=awaiting_plex)
+        if deluge_ok:
+            record_backlog(downloading=downloading, awaiting_plex=awaiting_plex)
+        else:
+            record_awaiting_plex(awaiting_plex)
+            return
         totals = {"active": 0, "queued": 0, "done": 0}
         active_titles: list[str] = []
         queued_titles: list[str] = []
