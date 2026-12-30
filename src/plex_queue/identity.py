@@ -8,14 +8,19 @@ contents do not decide what an unclassified year means.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from plex_queue.models import Copy
 from plex_queue.titles import (
     YEAR,
+    parse_request,
+    phrase_match,
     series_year,
+    title_after_season,
     title_before_season,
+    tokenize,
 )
 
 MATCH = "match"
@@ -26,6 +31,11 @@ CONFLICT = "conflict"
 IMDB_MISSING = "missing"
 IMDB_MALFORMED = "malformed"
 IMDB_PRESENT = "present"
+
+_EP_TAIL = re.compile(r"(?i)^(?:e|ep|episode)\s*(\d{1,2})\b")
+_TRAILING_TITLE_NOISE = frozenset({
+    "complete", "internal", "season", "pack", "proper", "repack",
+})
 
 
 @dataclass(frozen=True)
@@ -193,7 +203,7 @@ def replace_path_confirms_series(
     season: int | None = None,
     episode: int | None = None,
 ) -> bool:
-    """True when a persisted replacement path is confirmed as the labeled series."""
+    """True when a persisted replacement path matches the labeled series release."""
     if not request_year or not replace_path:
         return True
     path = Path(replace_path)
@@ -216,7 +226,119 @@ def replace_path_confirms_series(
             "episode", title or path.stem, None, title or None,
             season, episode, None, str(path),
         )
-    return copy_confirms_series_year(request_year, copy)
+    if not copy_confirms_series_year(request_year, copy):
+        return False
+    return release_matches_label(
+        title=title,
+        season=season,
+        episode=episode,
+        name=path.stem,
+        path=path,
+        copy=copy,
+    )
+
+
+def release_matches_label(
+    *,
+    title: str = "",
+    season: int | None = None,
+    episode: int | None = None,
+    name: str = "",
+    path: Path | None = None,
+    copy: Copy | None = None,
+) -> bool:
+    """False when explicit title, season, or episode evidence conflicts with the label."""
+    found_titles, found_seasons, found_episodes = _release_markers(name, path, copy)
+    if title and found_titles and not _titles_agree(title, found_titles):
+        return False
+    if season is not None and found_seasons and int(season) not in found_seasons:
+        return False
+    if season is not None and len(found_seasons) > 1:
+        return False
+    if episode is not None and found_episodes and int(episode) not in found_episodes:
+        return False
+    if episode is not None and len(found_episodes) > 1:
+        return False
+    return True
+
+
+def _release_markers(
+    name: str,
+    path: Path | None,
+    copy: Copy | None,
+) -> tuple[set[str], set[int], set[int]]:
+    titles: set[str] = set()
+    seasons: set[int] = set()
+    episodes: set[int] = set()
+    if copy is not None:
+        if copy.kind == "episode":
+            if copy.show:
+                titles.add(str(copy.show))
+        elif copy.title:
+            titles.add(str(copy.title))
+        if copy.season is not None:
+            seasons.add(int(copy.season))
+        if copy.episode is not None:
+            episodes.add(int(copy.episode))
+    for text in (name, Path(path).stem if path is not None else ""):
+        if not text:
+            continue
+        parsed = parse_request(text)
+        head = title_before_season(text)
+        if head:
+            titles.add(head)
+        if parsed.season is not None:
+            seasons.add(int(parsed.season))
+        episode = parsed.episode
+        if episode is None:
+            episode = _episode_from_season_tail(text)
+        if episode is not None:
+            episodes.add(int(episode))
+    if path is not None:
+        for parent in Path(path).parents:
+            parsed = parse_request(parent.name)
+            if parsed.season is not None:
+                seasons.add(int(parsed.season))
+                break
+    return titles, seasons, episodes
+
+
+def _episode_from_season_tail(text: str) -> int | None:
+    """Episode number after Sxx when the name uses S05.E04 or S05 E04."""
+    tail = title_after_season(text)
+    if not tail:
+        return None
+    match = _EP_TAIL.match(tail)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _title_tokens(text: str) -> tuple[str, ...]:
+    from plex_queue.place import cleaned_title
+
+    cleaned = cleaned_title(text) or text
+    tokens = list(tokenize(cleaned))
+    while len(tokens) > 1 and tokens[-1] in _TRAILING_TITLE_NOISE:
+        tokens.pop()
+    return tuple(tokens)
+
+
+def _titles_agree(want: str, found: set[str]) -> bool:
+    want_tokens = _title_tokens(want)
+    if not want_tokens:
+        return True
+    usable = []
+    for item in found:
+        tokens = _title_tokens(item)
+        if tokens:
+            usable.append(tokens)
+    if not usable:
+        return True
+    return all(
+        phrase_match(want_tokens, list(tokens)) or phrase_match(tokens, list(want_tokens))
+        for tokens in usable
+    )
 
 
 def _folder_year(path: Path) -> int | None:

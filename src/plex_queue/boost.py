@@ -6,7 +6,11 @@ from collections import defaultdict
 
 from plex_queue.models import Hit, Torrent
 from plex_queue.place import cleaned_title, is_complete
-from plex_queue.identity import classified_premiere_year, series_identity_ready
+from plex_queue.identity import (
+    classified_premiere_year,
+    release_matches_label,
+    series_identity_ready,
+)
 from plex_queue.titles import parse_request, tokenize, video_height
 
 log = logging.getLogger(__name__)
@@ -142,8 +146,15 @@ def torrent_confirms_labeled_series(ledger, torrent: Torrent | None) -> bool:
     label = ledger.label(torrent.hash)
     if label is None or label.kind != "show" or not label.year:
         return True
-    return series_identity_ready(
+    if not series_identity_ready(
         label.year, torrent.name, ledger_year=label.year,
+    ):
+        return False
+    return release_matches_label(
+        title=label.title,
+        season=label.season,
+        episode=label.episode,
+        name=torrent.name,
     )
 
 
