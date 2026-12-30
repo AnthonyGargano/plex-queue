@@ -15,6 +15,7 @@ from plex_queue.cache import TtlCache
 from plex_queue.config import TorznabConfig, validate_search_endpoint
 from plex_queue.models import Hit
 from plex_queue.place import cleaned_title
+from plex_queue.identity import MATCH, release_identity
 from plex_queue.titles import (
     franchise_match,
     is_adult_release,
@@ -30,7 +31,8 @@ EMPTY_HASH = "0" * 40
 _HITS_CACHE: TtlCache[list[Hit]] = TtlCache(900)
 
 
-def matching_hits(query: str, hits: list[Hit]) -> list[Hit]:
+def related_hits(query: str, hits: list[Hit]) -> list[Hit]:
+    """Title, season, and episode matches, without TV series-year identity."""
     request = parse_request(query)
     if not request.tokens:
         return []
@@ -70,6 +72,36 @@ def matching_hits(query: str, hits: list[Hit]) -> list[Hit]:
         if phrase_match(request.tokens, hit_words):
             matched.append(hit)
     return matched
+
+
+def matching_hits(query: str, hits: list[Hit]) -> list[Hit]:
+    """Keep title matches that confirm the requested series when a year is named."""
+    request = parse_request(query)
+    related = related_hits(query, hits)
+    tv = request.season is not None or request.kind == "show"
+    if not request.year or not tv:
+        return related
+    return [
+        hit for hit in related
+        if release_identity(
+            request.year, hit.name,
+            provider_imdb=getattr(hit, "imdb_id", None),
+            request_imdb=request.imdb_id,
+        ) == MATCH
+    ]
+
+
+def dedupe_hits(hits: list[Hit]) -> list[Hit]:
+    """Keep the first hit for each info-hash, preserving provider order."""
+    seen: set[str] = set()
+    unique: list[Hit] = []
+    for hit in hits:
+        digest = str(hit.info_hash or "").lower()
+        if not digest or digest in seen:
+            continue
+        seen.add(digest)
+        unique.append(hit)
+    return unique
 
 
 def magnet_uri(hit: Hit) -> str:
@@ -145,7 +177,7 @@ def fetch_hits(
                 size=int(row.get("size") or 0),
             )
         )
-    matched = matching_hits(filter_query, hits)
+    matched = related_hits(filter_query, hits)
     # Do not cache empty results: a transient empty API reply must not block
     # queuing for the full TTL.
     if matched:
