@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from plex_queue.cache import TtlCache
 from plex_queue.config import TorznabConfig
 from plex_queue.models import Hit
-from plex_queue.search import matching_hits
+from plex_queue.search import related_hits
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ def fetch_torznab_hits(
         timeout=timeout,
     )
     hits = parse_torznab_xml(xml_text)
-    matched = matching_hits(filter_query, hits)
+    matched = related_hits(filter_query, hits)
     if matched:
         _HITS_CACHE.set(cache_key, matched)
     return list(matched)
@@ -97,6 +97,7 @@ def _item_to_hit(item: ET.Element) -> Hit | None:
     size = 0
     seeders = 0
     info_hash = None
+    imdb_id = None
     blobs: list[str] = []
     for child in list(item):
         name = _local(child.tag)
@@ -119,6 +120,8 @@ def _item_to_hit(item: ET.Element) -> Hit | None:
                 seeders = _int(value)
             elif attr == "size" and not size:
                 size = _int(value)
+            elif attr in {"imdb", "imdbid"} and not imdb_id:
+                imdb_id = value or None
     if info_hash is None:
         for blob in blobs:
             info_hash = normalize_info_hash(blob)
@@ -131,6 +134,7 @@ def _item_to_hit(item: ET.Element) -> Hit | None:
         info_hash=info_hash,
         seeders=seeders,
         size=size,
+        imdb_id=imdb_id,
     )
 
 

@@ -518,6 +518,14 @@ def title_before_season(text: str) -> str | None:
     return head or None
 
 
+def series_year(text: str) -> int | None:
+    """Premiere year from a TV name. Only a year before Sxx is classified."""
+    head = title_before_season(text)
+    if head is not None:
+        return parse_request(head).year
+    return parse_request(text).year
+
+
 def title_after_season(text: str) -> str | None:
     """Episode-title tail after the first SxxExx / Season N marker, if any."""
     work = str(text or "").strip()

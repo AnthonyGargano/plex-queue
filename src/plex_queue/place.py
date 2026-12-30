@@ -39,9 +39,11 @@ from plex_queue.titles import (
     is_release_only_label,
     is_year,
     parse_request,
+    series_year,
     title_before_season,
     unwrap_user_cue_brackets,
 )
+from plex_queue.identity import classified_premiere_year
 
 log = logging.getLogger(__name__)
 
@@ -373,13 +375,67 @@ def movie_folder(label: Label) -> str:
     return title
 
 
-def show_folder(label: Label) -> str:
+def infer_show_year(
+    name: str,
+    title: str = "",
+    roots: tuple[Path, ...] | list[Path] | None = None,
+    known_years: set[int] | None = None,
+) -> int | None:
+    """Premiere year only when the release classifies one. Trailing years stay unknown."""
+    del title, roots, known_years
+    return classified_premiere_year(name)
+
+
+def show_folder(
+    label: Label,
+    root: Path | None = None,
+    roots: tuple[Path, ...] | list[Path] | None = None,
+    allow_yearless: bool = True,
+) -> str:
     """Show library folder without a leftover S01 from a season pack name."""
     title = cleaned_title(label.title) or label.title
-    return safe_name(title)
+    folder = safe_name(title)
+    if not label.year:
+        return folder
+    yeared = safe_name(f"{folder} ({label.year})")
+    search_roots = [Path(item) for item in (roots or ())]
+    if root is not None and Path(root) not in search_roots:
+        search_roots.append(Path(root))
+    if search_roots:
+        if any((item / yeared).is_dir() for item in search_roots):
+            return yeared
+        sibling = False
+        for item in search_roots:
+            if not item.is_dir():
+                continue
+            try:
+                names = [child.name for child in item.iterdir() if child.is_dir()]
+            except OSError:
+                continue
+            prefix = f"{folder} (".casefold()
+            if any(
+                name.casefold().startswith(prefix) and name.endswith(")")
+                and name[name.rfind("(") + 1:-1].isdigit()
+                for name in names
+            ):
+                sibling = True
+                break
+        if (
+            allow_yearless
+            and not sibling
+            and any((item / folder).is_dir() for item in search_roots)
+        ):
+            return folder
+    return yeared
 
 
-def video_destination(label: Label, relative: str, root: Path) -> Path | None:
+def video_destination(
+    label: Label,
+    relative: str,
+    root: Path,
+    roots: tuple[Path, ...] | list[Path] | None = None,
+    allow_yearless: bool = True,
+) -> Path | None:
     name = safe_filename(Path(relative).name)
     parsed = parse_request(relative.replace("\\", " ").replace("/", " "))
     if label.kind == "movie":
@@ -388,7 +444,7 @@ def video_destination(label: Label, relative: str, root: Path) -> Path | None:
     if season is None:
         return None
     episode = parsed.episode if parsed.episode is not None else label.episode
-    folder = show_folder(label)
+    folder = show_folder(label, root, roots, allow_yearless=allow_yearless)
     filename = name
     if episode and parsed.episode is None:
         filename = f"{folder} S{season:02d}E{episode:02d}{Path(name).suffix}"
@@ -507,7 +563,7 @@ def detect_show_pack_label(
         if getattr(parsed, "season", None) is not None
     }
     season = next(iter(seasons)) if len(seasons) == 1 else None
-    return Label("show", show_title, None, season, None)
+    return Label("show", show_title, series_year(download.name), season, None)
 
 
 def _under_pack_extra_dir(path: str) -> bool:
@@ -598,6 +654,8 @@ def plan(
     root: Path,
     download_roots: tuple[str, ...] | list[str] | None = None,
     files: tuple[RemoteFile, ...] | list[RemoteFile] | None = None,
+    library_roots: tuple[Path, ...] | list[Path] | None = None,
+    allow_yearless: bool = True,
 ) -> tuple[list[CopyJob], str | None]:
     roots = tuple(download_roots) if download_roots is not None else DEFAULT_DOWNLOAD_ROOTS
     videos = []
@@ -629,7 +687,9 @@ def plan(
     jobs = []
     stems = {}
     for video in videos:
-        dest = video_destination(label, video.path, root)
+        dest = video_destination(
+            label, video.path, root, library_roots, allow_yearless=allow_yearless,
+        )
         if dest is None:
             return [], (
                 f"I know {label.title} is a show, but not which season "

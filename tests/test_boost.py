@@ -12,6 +12,7 @@ from plex_queue.boost import (
     pick_alternate_hit,
     stuck_torrents,
     title_group_key,
+    title_key_is_precise,
 )
 from plex_queue.config import Config
 from plex_queue.ledger import Ledger
@@ -56,6 +57,19 @@ def test_stuck_filter_excludes_young_progressing_and_done():
     assert stuck_torrents([young, moving, progressed, done, stuck], now=now) == [stuck]
     # Manual /boost: young idle 0% counts as stuck (no age wait).
     assert is_stuck(young, now=now, min_age_seconds=MANUAL_STUCK_MIN_AGE_SECONDS) is True
+
+
+def test_title_group_key_keeps_same_name_series_years_apart():
+    classic = title_group_key(
+        kind="show", title="Doctor Who", year=1963, season=5,
+    )
+    modern = title_group_key(
+        kind="show", title="Doctor Who", year=2005, season=5,
+    )
+    assert classic is not None and modern is not None
+    assert classic != modern
+    assert title_key_is_precise(classic)
+    assert title_key_is_precise(modern)
 
 
 def test_title_group_key_keeps_identity_and_ultimatum_apart():

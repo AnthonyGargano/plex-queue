@@ -1,0 +1,171 @@
+"""Television series identity and year classification.
+
+A year before the first season or episode marker is a classified premiere
+year. Any other year in a release or file name stays unclassified: it may
+be a premiere year, a broadcast year, or something else. Local library
+contents do not decide what an unclassified year means.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from plex_queue.models import Copy
+from plex_queue.titles import (
+    YEAR,
+    series_year,
+    title_before_season,
+)
+
+MATCH = "match"
+MISMATCH = "mismatch"
+AMBIGUOUS = "ambiguous"
+CONFLICT = "conflict"
+
+IMDB_MISSING = "missing"
+IMDB_MALFORMED = "malformed"
+IMDB_PRESENT = "present"
+
+
+@dataclass(frozen=True)
+class ReleaseYears:
+    premiere: int | None
+    unclassified: frozenset[int]
+
+
+def classify_release_years(name: str) -> ReleaseYears:
+    """Split a release or file name into a premiere year and leftover years."""
+    text = str(name or "")
+    head = title_before_season(text)
+    premiere = series_year(text)
+    if head is not None:
+        tail = _text_after_season(text)
+        unclassified = _years_in(tail)
+        return ReleaseYears(premiere, frozenset(unclassified))
+    years = _years_in(text)
+    if premiere:
+        years.discard(premiere)
+    return ReleaseYears(premiere, frozenset(years))
+
+
+def classified_premiere_year(name: str) -> int | None:
+    return series_year(name)
+
+
+def normalize_imdb_id(value: str | None) -> tuple[str | None, str]:
+    """Return a canonical tt-id and whether the value is missing, malformed, or present."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None, IMDB_MISSING
+    digits = text[2:] if text.startswith("tt") else text
+    if digits.isdigit() and 7 <= len(digits) <= 8:
+        return f"tt{digits}", IMDB_PRESENT
+    return None, IMDB_MALFORMED
+
+
+def release_identity(
+    request_year: int | None,
+    name: str,
+    *,
+    ledger_year: int | None = None,
+    provider_imdb: str | None = None,
+    request_imdb: str | None = None,
+) -> str:
+    """Compare a year-qualified request with a release or torrent name.
+
+    A provider IMDb id corroborates identity only when it equals the
+    established series id for the request. A different id is not treated as
+    a series mismatch, because the provider may have returned an episode id.
+    """
+    if not request_year:
+        return MATCH
+    if ledger_year:
+        return MATCH if ledger_year == request_year else MISMATCH
+    name_identity = _name_identity(request_year, name)
+    provider_id, provider_state = normalize_imdb_id(provider_imdb)
+    request_id, request_state = normalize_imdb_id(request_imdb)
+    if provider_state != IMDB_PRESENT or request_state != IMDB_PRESENT:
+        return name_identity
+    if provider_id == request_id:
+        if name_identity == MISMATCH:
+            return CONFLICT
+        return MATCH
+    if name_identity == MATCH:
+        # Name confirms the premiere year, but the provider id is not the
+        # established series id. That id may be episode-level, so keep the
+        # name match rather than inventing a series conflict.
+        return MATCH
+    return name_identity
+
+
+def _name_identity(request_year: int, name: str) -> str:
+    premiere = classified_premiere_year(name)
+    if premiere == request_year:
+        return MATCH
+    if premiere:
+        return MISMATCH
+    return AMBIGUOUS
+
+
+def copy_premiere_years(copy: Copy) -> set[int]:
+    """Classified premiere years from folder, index, and filename."""
+    years: set[int] = set()
+    if copy.path:
+        folder = _folder_year(Path(copy.path))
+        if folder:
+            years.add(folder)
+        filename = classified_premiere_year(Path(copy.path).stem)
+        if filename:
+            years.add(filename)
+    if copy.year:
+        years.add(copy.year)
+    return years
+
+
+def copy_identity(copy: Copy) -> tuple[int | None, bool]:
+    """Return the confirmed premiere year, or mark conflicting metadata."""
+    years = copy_premiere_years(copy)
+    if len(years) > 1:
+        return None, True
+    if len(years) == 1:
+        return next(iter(years)), False
+    return None, False
+
+
+def copy_match(request_year: int | None, copy: Copy) -> str:
+    if not request_year:
+        return MATCH
+    year, conflict = copy_identity(copy)
+    if conflict:
+        return CONFLICT
+    if year == request_year:
+        return MATCH
+    if year:
+        return MISMATCH
+    return AMBIGUOUS
+
+
+def _folder_year(path: Path) -> int | None:
+    from plex_queue.library import _year_from_show_folder
+
+    return _year_from_show_folder(path)
+
+
+def _text_after_season(text: str) -> str:
+    from plex_queue.titles import SEASON_EP, SEASON_ONLY, SEASON_WORD, X_EP
+
+    probe = text.replace(".", " ").replace("_", " ")
+    cut = None
+    for pattern in (SEASON_EP, X_EP, SEASON_WORD, SEASON_ONLY):
+        match = pattern.search(probe)
+        if match:
+            cut = match.end()
+            break
+    if cut is None:
+        return ""
+    return probe[cut:]
+
+
+def _years_in(text: str) -> set[int]:
+    return {int(year) for year in YEAR.findall(str(text or ""))}

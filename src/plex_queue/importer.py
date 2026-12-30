@@ -7,6 +7,7 @@ import stat
 import threading
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 from plex_queue.errors import public_error, redact_paths
@@ -23,13 +24,14 @@ from plex_queue.place import (
     confined,
     detect_show_pack_label,
     gb,
+    infer_show_year,
     pack_file_groups,
     parse_finished,
     plan,
     survey,
     under_roots,
 )
-from plex_queue.titles import parse_request
+from plex_queue.titles import parse_request, phrase_match, series_year, tokenize
 from plex_queue.boost import clear_boost_siblings
 from plex_queue.upgrades import (
     RECYCLE_BIN,
@@ -385,6 +387,11 @@ class Importer:
                 )
         from plex_queue.tidy import import_dirs
 
+        if label.kind == "show" and not label.year:
+            inferred_year = self._infer_label_year(download.name, label.title)
+            if inferred_year:
+                label = replace(label, year=inferred_year)
+                self.ledger.remember(download.hash, label)
         groups = pack_file_groups(download, label)
         prepared: list[tuple[Label, Path, list, str]] = []
         deferred_space: list[str] = []
@@ -407,8 +414,11 @@ class Importer:
                     f"No {group_label.kind} folders are configured.",
                 ), []
             probe_root = Path(roots[0])
+            allow_yearless = self._allow_yearless_show_folder(group_label)
             jobs, problem = plan(
                 download, group_label, probe_root, self.download_roots, files=group_files,
+                library_roots=roots,
+                allow_yearless=allow_yearless,
             )
             if problem:
                 return self._once(download.hash, "needs_detail", problem), []
@@ -425,6 +435,8 @@ class Importer:
             if report.root != probe_root:
                 jobs, problem = plan(
                     download, group_label, report.root, self.download_roots, files=group_files,
+                    library_roots=roots,
+                    allow_yearless=allow_yearless,
                 )
                 if problem or not jobs:
                     return self._once(
@@ -537,6 +549,38 @@ class Importer:
             moved = f"{moved}\n" + "\n".join(sibling_notes)
         return moved, scan_folders
 
+    def _infer_label_year(self, name: str, title: str) -> int | None:
+        return infer_show_year(name, title)
+
+    def _allow_yearless_show_folder(self, label: Label) -> bool:
+        """Reuse Title/ only when every same-title copy confirms this premiere year."""
+        if (
+            self.library is None
+            or label.kind != "show"
+            or not label.year
+        ):
+            return True
+        copies = self.library.find_if_loaded(
+            parse_request(label.title),
+        )
+        if not copies and not getattr(self.library, "loaded", False):
+            try:
+                self.library.ensure_fresh()
+            except (OSError, sqlite3.Error):
+                return False
+            copies = self.library.find_if_loaded(parse_request(label.title))
+        from plex_queue.identity import MATCH, copy_match
+
+        want = tuple(tokenize(label.title))
+        for copy in copies or self.library.copies:
+            raw = copy.show if copy.kind == "episode" else copy.title
+            tokens = copy.tokens or tuple(tokenize(raw or ""))
+            if want and tokens and not phrase_match(want, list(tokens)):
+                continue
+            if copy_match(label.year, copy) != MATCH:
+                return False
+        return True
+
     def _retire_imported(self, download) -> str | None:
         """Remove a finished torrent whose files are already in the library."""
         state = self.ledger.state(download.hash) or {}
@@ -626,9 +670,12 @@ class Importer:
             return error or "Nothing in Deluge matches that."
         parsed = parse_request(chosen.name)
         title = cleaned_title(chosen.name) or chosen.name
+        year = parsed.year if kind == "movie" else (
+            series_year(chosen.name) or self._infer_label_year(chosen.name, title)
+        )
         self.ledger.remember(
             chosen.hash,
-            Label(kind, title, parsed.year, parsed.season, parsed.episode),
+            Label(kind, title, year, parsed.season, parsed.episode),
         )
         return (
             f"Marked {chosen.short_id} as a {kind}: {title}. "

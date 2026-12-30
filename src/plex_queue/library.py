@@ -23,6 +23,7 @@ from plex_queue.titles import (
     screen_height,
     title_after_season,
     title_before_season,
+    series_year,
     tokenize,
     video_height,
 )
@@ -190,11 +191,6 @@ class Library:
         found = []
         matcher = franchise_match if request.collection else phrase_match
         for copy in self.copies:
-            if request.season or request.episode:
-                if copy.season != request.season:
-                    continue
-                if request.episode and copy.episode != request.episode:
-                    continue
             if request.kind == "movie" and copy.kind == "episode":
                 continue
             if request.kind == "show" and copy.kind == "movie":
@@ -208,6 +204,8 @@ class Library:
                 tokens = tuple(tokenize(cleaned_title(raw or "") or (raw or "")))
             if not matcher(request.tokens, list(tokens)):
                 continue
+            # Movies and loose files still use the copy year. Episodes are
+            # filtered below so a classic series year cannot hide behind Sxx.
             if (
                 request.year
                 and not request.collection
@@ -216,7 +214,19 @@ class Library:
                 and copy.year != request.year
             ):
                 continue
+            if request.season or request.episode:
+                if copy.season != request.season:
+                    continue
+                if request.episode and copy.episode != request.episode:
+                    continue
             found.append(copy)
+        if request.year and not request.collection and request.kind != "movie":
+            from plex_queue.identity import MATCH, copy_match
+
+            found = [
+                copy for copy in found
+                if copy_match(request.year, copy) == MATCH
+            ]
         return found
 
 
@@ -263,8 +273,10 @@ def copy_from_file(path: Path) -> Copy:
         show = "Unknown Show"
     ep_tail = title_after_season(path.stem)
     title = (cleaned_title(ep_tail) or ep_tail) if ep_tail else show
+    # Only a folder year or a year before Sxx is a classified premiere year.
+    year = _year_from_show_folder(path) or series_year(path.stem)
     return make_copy(
-        kind, title, parsed.year, show, parsed.season, parsed.episode,
+        kind, title, year, show, parsed.season, parsed.episode,
         video_height(path.stem), str(path),
     )
 
@@ -282,17 +294,42 @@ def _usable_show_head(head: str | None) -> str | None:
     return cleaned
 
 
-def _show_from_parent_folders(path: Path) -> str | None:
-    """When the stem has no usable show head, use Show/Season XX/file layout."""
+def _is_season_folder(name: str) -> bool:
+    """True for Season 5, S05, and Show - Season 5 folder names."""
+    if not name:
+        return False
+    if re.match(r"(?i)^(?:season\s*\d+|s\d{1,2})\b", name):
+        return True
+    return parse_request(name).season is not None
+
+
+def _show_folder_name(path: Path) -> str:
+    """Show folder for Show/Season XX/file, or the file's own parent."""
     parent = path.parent
     name = parent.name.strip()
-    if re.match(r"(?i)^(?:season\s*\d+|s\d{1,2})\b", name):
+    if _is_season_folder(name):
         name = parent.parent.name.strip()
-    if not name or re.match(r"(?i)^(?:season\s*\d+|s\d{1,2})\b", name):
+    if not name or _is_season_folder(name):
+        return ""
+    return name
+
+
+def _show_from_parent_folders(path: Path) -> str | None:
+    """When the stem has no usable show head, use Show/Season XX/file layout."""
+    name = _show_folder_name(path)
+    if not name:
         return None
     # Same raw-then-clean order as _usable_show_head so "Complete Series"
     # parents are rejected before TRAILING_SHOW leaves a lone "Complete".
     return _usable_show_head(name)
+
+
+def _year_from_show_folder(path: Path) -> int | None:
+    """Series year from a folder like Doctor Who (2005), when the file name has none."""
+    name = _show_folder_name(path)
+    if not name:
+        return None
+    return parse_request(name).year
 
 
 def load_plex(path: Path) -> list[Copy]:

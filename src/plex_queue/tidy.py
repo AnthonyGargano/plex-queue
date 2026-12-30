@@ -495,7 +495,7 @@ def _shelf_from_library(label, library, buckets) -> str | None:
     request = Request(
         title,
         tokens,
-        label.year if label.kind == "movie" else None,
+        label.year,
         None,
         None,
         label.kind,

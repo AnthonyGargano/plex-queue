@@ -147,6 +147,588 @@ def test_loose_file_keeps_its_episode_number():
     assert found == [copy]
 
 
+def test_year_request_does_not_treat_classic_doctor_who_as_2005():
+    classic = Copy(
+        "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+    )
+    modern = Copy(
+        "episode", "The Hungry Earth (1)", 2005, "Doctor Who (2005)",
+        5, 8, 352, "E:/Shows/Doctor Who (2005)/Season 5/S05E08.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [classic, modern]
+    found = library.find(parse_request("Doctor who (2005) s05e03"))
+    assert found == []
+    season = library.find(parse_request("Doctor who (2005) tv show season 5"))
+    assert season == [modern]
+    classic_hit = library.find(parse_request("Doctor who (1963) s05e03"))
+    assert classic_hit == [classic]
+
+
+def test_episode_file_takes_series_year_from_show_folder(tmp_path):
+    show = tmp_path / "Doctor Who (2005)" / "Season 5"
+    show.mkdir(parents=True)
+    video = show / "Doctor Who - S05E03 - Victory of the Daleks.avi"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.year == 2005
+    assert copy.season == 5 and copy.episode == 3
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == [copy]
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == []
+
+
+def test_year_qualified_request_skips_yearless_copies_when_series_years_exist():
+    yearless = Copy(
+        "episode", "The Tomb of the Cybermen (3)", None, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who/Season 5/S05E03.avi",
+    )
+    modern = Copy(
+        "episode", "Victory of the Daleks", 2005, "Doctor Who (2005)",
+        5, 3, 1080, "E:/Shows/Doctor Who (2005)/Season 5/S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [yearless, modern]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == [modern]
+    found = library.find(parse_request("Doctor who s05e03"))
+    assert {copy.path for copy in found} == {yearless.path, modern.path}
+    classic = Copy(
+        "episode", "The Daleks", 1963, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+    )
+    library.copies = [yearless, classic]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+
+
+def test_season_search_rejects_a_different_series_year():
+    hits = [
+        hit("Doctor.Who.1963.S05E03.480p", 40, "aa" * 20),
+        hit("Doctor.Who.2005.S05E03.1080p", 12, "bb" * 20),
+        hit("Doctor.Who.S05E03.1080p", 8, "cc" * 20),
+    ]
+    matched = matching_hits("Doctor who (2005) s05e03", hits)
+    assert [item.info_hash for item in matched] == ["bb" * 20]
+    episode_year = matching_hits(
+        "Breaking Bad (2008) s05e01",
+        [hit("Breaking.Bad.S05E01.2012.1080p", 20, "dd" * 20)],
+    )
+    assert episode_year == []
+    close_year = matching_hits(
+        "Breaking Bad (2008) season 5",
+        [hit("Breaking.Bad.S05.2012.1080p", 40, "ff" * 20)],
+    )
+    assert close_year == []
+    earlier_pack = matching_hits(
+        "Doctor who (2005) season 5",
+        [hit("Doctor.Who.S05.1963.1080p", 40, "f4" * 20)],
+    )
+    assert earlier_pack == []
+    earlier_episode = matching_hits(
+        "Doctor who (2005) s05e03",
+        [hit("Doctor.Who.S05E03.1963.1080p", 40, "f5" * 20)],
+    )
+    assert earlier_episode == []
+    broadcast_before = matching_hits(
+        "Breaking Bad (2008) s05e01",
+        [hit("Breaking.Bad.2012.S05E01.1080p", 20, "f1" * 20)],
+    )
+    assert broadcast_before == []
+    long_run = matching_hits(
+        "The Simpsons (1989) season 30",
+        [hit("The.Simpsons.S30.2018.1080p", 20, "f2" * 20)],
+    )
+    assert long_run == []
+
+
+def test_year_qualified_movie_lookup_rejects_the_other_year():
+    library = Library(None, [])
+    library.loaded = True
+    older = movie("The Thing", 1982, 1080, "D:/Movies/The Thing (1982).mkv")
+    newer = movie("The Thing", 2011, 720, "D:/Movies/The Thing (2011).mkv")
+    library.copies = [older, newer]
+    assert library.find(parse_request("The Thing 2011")) == [newer]
+    assert library.find(parse_request("The Thing 1982")) == [older]
+
+
+def test_year_qualified_upgrade_does_not_retire_a_yearless_episode(tmp_path):
+    from plex_queue.ledger import Ledger
+
+    shows = tmp_path / "Shows"
+    weak = shows / "Doctor Who" / "Season 5" / "Doctor Who - S05E03.avi"
+    weak.parent.mkdir(parents=True)
+    weak.write_bytes(b"sd")
+    library = Library(None, [shows])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", None, "Doctor Who",
+            5, 3, 480, str(weak),
+        ),
+    ]
+    digest = "a5" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.2005.S05E03.1080p", 40, digest),
+            ])
+
+    text = Service(
+        library, Search(), deluge, ledger=ledger, roots=[shows],
+    ).request("Doctor who (2005) s05e03", kind="show")
+    assert "Queued" in text
+    assert digest in deluge.added[0]
+    state = ledger.state(digest) or {}
+    assert not state.get("replace_path")
+    assert not state.get("replace_paths")
+
+
+def test_year_qualified_upgrade_still_retires_the_confirmed_series(tmp_path):
+    from plex_queue.ledger import Ledger
+
+    shows = tmp_path / "Shows"
+    weak = shows / "Doctor Who (2005)" / "Season 5" / "Doctor Who - S05E03.avi"
+    weak.parent.mkdir(parents=True)
+    weak.write_bytes(b"sd")
+    library = Library(None, [shows])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "Victory of the Daleks", 2005, "Doctor Who",
+            5, 3, 480, str(weak),
+        ),
+    ]
+    digest = "b5" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.2005.S05E03.1080p", 40, digest),
+            ])
+
+    text = Service(
+        library, Search(), deluge, ledger=ledger, roots=[shows],
+    ).request("Doctor who (2005) s05e03", kind="show")
+    assert "Queued" in text
+    state = ledger.state(digest)
+    assert state["replace_path"] == str(weak)
+
+
+def test_episode_file_under_named_season_folder_keeps_series_year(tmp_path):
+    show = tmp_path / "Doctor Who (2005)" / "Doctor Who - Season 5"
+    show.mkdir(parents=True)
+    video = show / "Doctor Who - S05E03 - Victory of the Daleks.avi"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.year == 2005
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == []
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == [copy]
+
+
+def test_year_qualified_season_request_does_not_queue_the_other_series():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    deluge = _Deluge()
+    queries = []
+
+    class Search:
+        def search(self, query, match_as=None):
+            queries.append(match_as or query)
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.1963.S05.480p", 80, "aa" * 20),
+                hit("Doctor.Who.2005.S05.1080p", 20, "bb" * 20),
+                hit("Doctor.Who.S05.1080p", 10, "cc" * 20),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert queries
+    assert all("2005" in query for query in queries)
+    assert "aa" * 20 not in "".join(deluge.added)
+    assert deluge.added
+    assert "bb" * 20 in deluge.added[0]
+    assert "Queued" in text
+
+
+def test_yearless_show_folder_does_not_treat_episode_year_as_series_year(tmp_path):
+    show = tmp_path / "Breaking Bad" / "Season 5"
+    show.mkdir(parents=True)
+    video = show / "Breaking.Bad.S05E01.2012.1080p.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.year is None
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Breaking Bad (2008) s05e01")) == []
+    assert library.find(parse_request("Breaking Bad s05e01")) == [copy]
+
+
+def test_filename_series_year_before_season_is_kept(tmp_path):
+    show = tmp_path / "Doctor Who" / "Season 5"
+    show.mkdir(parents=True)
+    video = show / "Doctor.Who.1963.S05E03.avi"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.year == 1963
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == [copy]
+
+
+def test_plex_copy_uses_filename_series_year_when_show_year_is_missing():
+    copy = Copy(
+        "episode", "The Tomb of the Cybermen (3)", None, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who/Season 5/Doctor.Who.1963.S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == [copy]
+
+
+def test_trailing_earlier_year_is_not_the_requested_series():
+    copy = Copy(
+        "episode", "The Tomb of the Cybermen (3)", 2005, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who/Season 5/Doctor.Who.S05E03.1963.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == [copy]
+
+
+def test_filename_series_year_wins_over_a_conflicting_index_year():
+    copy = Copy(
+        "episode", "The Tomb of the Cybermen (3)", 2005, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who/Season 5/Doctor.Who.1963.S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == []
+
+
+def test_show_folder_year_wins_over_a_conflicting_index_year():
+    copy = Copy(
+        "episode", "The Tomb of the Cybermen (3)", 2005, "Doctor Who",
+        5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == []
+
+
+def test_known_other_series_year_drops_an_episode_named_with_that_year():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.S05E03.1963.1080p", 80, "aa" * 20),
+                hit("Doctor.Who.2005.S05E03.1080p", 20, "bb" * 20),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) s05e03", kind="show",
+    )
+    assert "Queued" in text
+    assert deluge.added
+    assert "bb" * 20 in deluge.added[0]
+    assert "aa" * 20 not in deluge.added[0]
+
+
+def test_other_season_year_keeps_yearless_classic_from_matching_2005():
+    modern = Copy(
+        "episode", "Rose", 2005, "Doctor Who",
+        1, 1, 1080, "E:/Shows/Doctor Who (2005)/Season 1/S01E01.avi",
+    )
+    classic = Copy(
+        "episode", "The Tomb of the Cybermen (3)", None, "Doctor Who",
+        5, 3, 1080, "E:/Shows/Doctor Who/Season 5/S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [modern, classic]
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == []
+
+
+def test_other_series_torrent_is_not_reused_when_library_has_no_year():
+    from plex_queue.models import Torrent
+
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = []
+    classic = "aa" * 20
+    modern = "bb" * 20
+    deluge = _Deluge([
+        Torrent(classic, "Doctor.Who.1963.S05.1080p", "Downloading", 10, 0, 0),
+    ])
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.1963.S05.1080p", 80, classic),
+                hit("Doctor.Who.2005.S05.1080p", 20, modern),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Already in Deluge" not in text
+    assert "Queued" in text
+    assert deluge.added
+    assert modern in deluge.added[0]
+    assert classic not in deluge.added[0]
+
+
+def test_episode_file_prefers_show_folder_year_over_episode_year(tmp_path):
+    show = tmp_path / "Breaking Bad (2008)" / "Season 5"
+    show.mkdir(parents=True)
+    video = show / "Breaking.Bad.S05E01.2012.1080p.mkv"
+    video.write_bytes(b"x")
+    copy = copy_from_file(video)
+    assert copy.year == 2008
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Breaking Bad (2008) s05e01")) == [copy]
+
+
+def test_year_qualified_request_does_not_reuse_the_other_series_torrent():
+    from plex_queue.models import Torrent
+
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    classic = "aa" * 20
+    modern = "bb" * 20
+    deluge = _Deluge([
+        Torrent(classic, "Doctor.Who.1963.S05.1080p", "Downloading", 10, 0, 0),
+    ])
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.1963.S05.1080p", 80, classic),
+                hit("Doctor.Who.2005.S05.1080p", 20, modern),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Already in Deluge" not in text
+    assert "Queued" in text
+    assert deluge.added
+    assert modern in deluge.added[0]
+    assert classic not in deluge.added[0]
+
+
+def test_path_year_keeps_a_yearless_episode_copy_on_its_series():
+    copy = Copy(
+        "episode", "Victory of the Daleks", None, "Doctor Who",
+        5, 3, 1080, "E:/Shows/Doctor Who (2005)/Season 5/S05E03.avi",
+    )
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [copy]
+    assert library.find(parse_request("Doctor who (1963) s05e03")) == []
+    assert library.find(parse_request("Doctor who (2005) s05e03")) == [copy]
+
+
+def test_episode_year_torrent_still_counts_as_already_in_deluge():
+    from plex_queue.models import Torrent
+
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = []
+    digest = "ee" * 20
+    deluge = _Deluge([
+        Torrent(digest, "Breaking.Bad.S05.1080p", "Downloading", 10, 0, 0),
+    ])
+
+    class Search:
+        def search(self, query, match_as=None):
+            return [
+                hit("Breaking.Bad.S05.1080p", 40, digest),
+            ]
+
+    text = Service(library, Search(), deluge).request(
+        "Breaking Bad (2008) season 5", kind="show",
+    )
+    assert "Already in Deluge" not in text
+    assert deluge.added == []
+    assert "cannot confirm" in text.lower()
+
+
+def test_year_qualified_search_drops_a_pack_named_with_the_other_series_year():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.S05.1963.1080p", 80, "aa" * 20),
+                hit("Doctor.Who.2005.S05.1080p", 20, "bb" * 20),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Queued" in text
+    assert deluge.added
+    assert "bb" * 20 in deluge.added[0]
+    assert "aa" * 20 not in deluge.added[0]
+
+
+def test_yearless_torrent_is_not_reused_when_another_series_year_exists():
+    from plex_queue.models import Torrent
+
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    classic = "aa" * 20
+    modern = "bb" * 20
+    deluge = _Deluge([
+        Torrent(classic, "Doctor.Who.S05.1080p", "Downloading", 10, 0, 0),
+    ])
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.S05.1080p", 80, classic),
+                hit("Doctor.Who.2005.S05.1080p", 20, modern),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Already in Deluge" not in text
+    assert "Queued" not in text
+    assert deluge.added == []
+    assert "cannot confirm" in text.lower()
+
+
+def test_yearless_season_hit_still_queues_when_no_year_named_release():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return [
+                hit("Doctor.Who.S05.1080p", 40, "cc" * 20),
+            ]
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Queued" not in text
+    assert deluge.added == []
+    assert "cannot confirm" in text.lower()
+
+
+def test_other_series_year_can_come_from_the_show_folder():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", None, "Doctor Who",
+            5, 3, 480, "E:/Shows/Doctor Who (1963)/Season 5/S05E03.avi",
+        ),
+    ]
+    deluge = _Deluge()
+
+    class Search:
+        def search(self, query, match_as=None):
+            return matching_hits(match_as or query, [
+                hit("Doctor.Who.S05.1963.1080p", 80, "aa" * 20),
+                hit("Doctor.Who.2005.S05.1080p", 20, "bb" * 20),
+            ])
+
+    text = Service(library, Search(), deluge).request(
+        "Doctor who (2005) tv show season 5", kind="show",
+    )
+    assert "Queued" in text
+    assert deluge.added
+    assert "bb" * 20 in deluge.added[0]
+    assert "aa" * 20 not in deluge.added[0]
+
+
+def test_year_qualified_show_fill_keeps_the_series_year():
+    library = Library(None, [])
+    library.loaded = True
+    library.copies = []
+    queries = []
+
+    class Search:
+        def search(self, query, match_as=None):
+            queries.append(match_as or query)
+            return []
+
+    Service(library, Search(), _Deluge()).request(
+        "Doctor who (2005)", kind="show",
+    )
+    assert queries
+    assert all("2005" in query for query in queries)
+
+
 def test_loose_file_show_ignores_episode_title_tail():
     copy = copy_from_file(
         Path("H:/Movies3/Bill Cosby/I Spy - S01E01 - So Long, Patrick Henry.mp4")

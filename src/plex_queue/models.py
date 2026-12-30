@@ -33,6 +33,7 @@ class Hit:
     info_hash: str
     seeders: int
     size: int
+    imdb_id: str | None = None
 
 
 @dataclass(frozen=True)

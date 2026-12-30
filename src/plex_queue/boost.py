@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from plex_queue.models import Hit, Torrent
 from plex_queue.place import cleaned_title, is_complete
+from plex_queue.identity import classified_premiere_year
 from plex_queue.titles import parse_request, tokenize, video_height
 
 log = logging.getLogger(__name__)
@@ -85,8 +86,13 @@ def title_group_key(
     if kind == "show" or season is not None:
         if season is None:
             return None
+        year_bit = str(int(year)) if year else ""
         if episode is not None:
+            if year_bit:
+                return f"show|{joined}|{year_bit}|s{int(season):02d}|e{int(episode):02d}"
             return f"show|{joined}|s{int(season):02d}|e{int(episode):02d}"
+        if year_bit:
+            return f"show|{joined}|{year_bit}|s{int(season):02d}"
         return f"show|{joined}|s{int(season):02d}"
     year_bit = str(int(year)) if year else ""
     return f"movie|{joined}|{year_bit}"
@@ -95,15 +101,22 @@ def title_group_key(
 def title_key_is_precise(key: str | None) -> bool:
     """True when a key is safe for same-title cleanup.
 
-    Movies need a year. Shows need at least a season (episode optional so a
-    season-pack group can clear incomplete packs for that season only).
+    Movies need a year. Shows need a confirmed premiere year and a season
+    (episode optional so a season-pack group can clear incomplete packs for
+    that season only). A yearless show key is not precise enough to group
+    same-title series for destructive cleanup.
     """
     if not key:
         return False
     parts = str(key).split("|")
     if parts[0] == "movie" and len(parts) >= 3 and parts[2].isdigit():
         return True
-    if parts[0] == "show" and len(parts) >= 3 and parts[2].startswith("s"):
+    if (
+        parts[0] == "show"
+        and len(parts) >= 4
+        and parts[2].isdigit()
+        and parts[3].startswith("s")
+    ):
         return True
     return False
 
@@ -173,6 +186,28 @@ def pick_alternate_hit(
     return max(pool, key=lambda hit: hit.seeders)
 
 
+def _confirmed_torrent_year(ledger, torrent: Torrent | None) -> int | None:
+    """Premiere/release year only when the torrent identity is confirmed."""
+    if torrent is None:
+        return None
+    if ledger is not None:
+        label = ledger.label(torrent.hash)
+        if label is not None and label.year:
+            return int(label.year)
+    parsed = parse_request(torrent.name)
+    if parsed.season is not None:
+        return classified_premiere_year(torrent.name)
+    return parsed.year
+
+
+def _boost_siblings_share_confirmed_series(
+    ledger, finished: Torrent | None, sibling: Torrent | None,
+) -> bool:
+    finished_year = _confirmed_torrent_year(ledger, finished)
+    sibling_year = _confirmed_torrent_year(ledger, sibling)
+    return bool(finished_year and sibling_year and finished_year == sibling_year)
+
+
 def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
     """Remove incomplete Deluge peers linked in the finished import's boost_group.
 
@@ -224,6 +259,13 @@ def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
             ledger.clear_boost_links(digest)
             continue
         if is_complete(fresh.state, fresh.progress):
+            remove_failed = True
+            continue
+        if not _boost_siblings_share_confirmed_series(
+            ledger, torrents.get(finished), fresh,
+        ):
+            # Legacy boost groups can mix unconfirmed same-title series.
+            # Leave the sibling in Deluge rather than removing the wrong show.
             remove_failed = True
             continue
         try:
@@ -300,10 +342,11 @@ def request_from_label_or_name(label, torrent_name: str):
     if kind not in {"movie", "show"}:
         kind = "show" if parsed.season is not None else "movie"
     display = " ".join(parsed.tokens) or torrent_name
+    year = parsed.year if kind == "movie" else classified_premiere_year(torrent_name)
     return Request(
         torrent_name,
         parsed.tokens,
-        parsed.year,
+        year,
         parsed.season,
         parsed.episode,
         kind,
