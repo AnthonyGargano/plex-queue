@@ -6,6 +6,11 @@ from collections import defaultdict
 
 from plex_queue.models import Hit, Torrent
 from plex_queue.place import cleaned_title, is_complete
+from plex_queue.identity import (
+    classified_premiere_year,
+    release_matches_label,
+    series_identity_ready,
+)
 from plex_queue.titles import parse_request, tokenize, video_height
 
 log = logging.getLogger(__name__)
@@ -85,8 +90,13 @@ def title_group_key(
     if kind == "show" or season is not None:
         if season is None:
             return None
+        year_bit = str(int(year)) if year else ""
         if episode is not None:
+            if year_bit:
+                return f"show|{joined}|{year_bit}|s{int(season):02d}|e{int(episode):02d}"
             return f"show|{joined}|s{int(season):02d}|e{int(episode):02d}"
+        if year_bit:
+            return f"show|{joined}|{year_bit}|s{int(season):02d}"
         return f"show|{joined}|s{int(season):02d}"
     year_bit = str(int(year)) if year else ""
     return f"movie|{joined}|{year_bit}"
@@ -95,15 +105,22 @@ def title_group_key(
 def title_key_is_precise(key: str | None) -> bool:
     """True when a key is safe for same-title cleanup.
 
-    Movies need a year. Shows need at least a season (episode optional so a
-    season-pack group can clear incomplete packs for that season only).
+    Movies need a year. Shows need a confirmed premiere year and a season
+    (episode optional so a season-pack group can clear incomplete packs for
+    that season only). A yearless show key is not precise enough to group
+    same-title series for destructive cleanup.
     """
     if not key:
         return False
     parts = str(key).split("|")
     if parts[0] == "movie" and len(parts) >= 3 and parts[2].isdigit():
         return True
-    if parts[0] == "show" and len(parts) >= 3 and parts[2].startswith("s"):
+    if (
+        parts[0] == "show"
+        and len(parts) >= 4
+        and parts[2].isdigit()
+        and parts[3].startswith("s")
+    ):
         return True
     return False
 
@@ -120,17 +137,44 @@ def title_group_key_from_label(label) -> str | None:
     )
 
 
+def torrent_confirms_labeled_series(ledger, torrent: Torrent | None) -> bool:
+    """True when a torrent's name and persisted label establish the same series."""
+    if torrent is None:
+        return False
+    if ledger is None:
+        return True
+    label = ledger.label(torrent.hash)
+    if label is None or label.kind != "show" or not label.year:
+        return True
+    if not series_identity_ready(
+        label.year, torrent.name, ledger_year=label.year,
+    ):
+        return False
+    return release_matches_label(
+        title=label.title,
+        season=label.season,
+        episode=label.episode,
+        name=torrent.name,
+    )
+
+
 def title_group_key_for_torrent(ledger, torrent: Torrent) -> str | None:
     """Resolve a title key from ledger label/state, else parse the torrent name."""
     if ledger is not None:
-        state = ledger.state(torrent.hash) or {}
-        stored = str(state.get("title_key") or "").strip()
-        if stored:
-            return stored
+        if not torrent_confirms_labeled_series(ledger, torrent):
+            return None
         label = ledger.label(torrent.hash)
         keyed = title_group_key_from_label(label)
+        if keyed and title_key_is_precise(keyed):
+            return keyed
+        state = ledger.state(torrent.hash) or {}
+        stored = str(state.get("title_key") or "").strip()
+        if stored and title_key_is_precise(stored):
+            return stored
         if keyed:
             return keyed
+        if stored:
+            return stored
     parsed, display = request_from_label_or_name(None, torrent.name)
     return title_group_key(
         kind=parsed.kind,
@@ -171,6 +215,47 @@ def pick_alternate_hit(
     if not pool:
         return None
     return max(pool, key=lambda hit: hit.seeders)
+
+
+def _confirmed_torrent_year(ledger, torrent: Torrent | None) -> int | None:
+    """Premiere/release year only when the torrent identity is confirmed."""
+    if torrent is None:
+        return None
+    parsed = parse_request(torrent.name)
+    if parsed.season is not None:
+        name_year = classified_premiere_year(torrent.name)
+    else:
+        name_year = parsed.year
+    ledger_year = None
+    if ledger is not None:
+        label = ledger.label(torrent.hash)
+        if label is not None and label.year:
+            ledger_year = int(label.year)
+    if name_year and ledger_year and name_year != ledger_year:
+        return None
+    return name_year or ledger_year
+
+
+def _boost_siblings_share_confirmed_series(
+    ledger, finished: Torrent | None, sibling: Torrent | None,
+) -> bool:
+    """True when both torrents share a confirmed year and the same release group."""
+    if finished is None or sibling is None:
+        return False
+    if not torrent_confirms_labeled_series(ledger, finished):
+        return False
+    if not torrent_confirms_labeled_series(ledger, sibling):
+        return False
+    finished_year = _confirmed_torrent_year(ledger, finished)
+    sibling_year = _confirmed_torrent_year(ledger, sibling)
+    if not (finished_year and sibling_year and finished_year == sibling_year):
+        return False
+    finished_key = title_group_key_for_torrent(ledger, finished)
+    sibling_key = title_group_key_for_torrent(ledger, sibling)
+    return bool(
+        title_key_is_precise(finished_key)
+        and finished_key == sibling_key
+    )
 
 
 def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
@@ -224,6 +309,13 @@ def clear_boost_siblings(ledger, deluge, finished_hash: str) -> list[str]:
             ledger.clear_boost_links(digest)
             continue
         if is_complete(fresh.state, fresh.progress):
+            remove_failed = True
+            continue
+        if not _boost_siblings_share_confirmed_series(
+            ledger, torrents.get(finished), fresh,
+        ):
+            # Legacy boost groups can mix unconfirmed same-title series.
+            # Leave the sibling in Deluge rather than removing the wrong show.
             remove_failed = True
             continue
         try:
@@ -300,10 +392,11 @@ def request_from_label_or_name(label, torrent_name: str):
     if kind not in {"movie", "show"}:
         kind = "show" if parsed.season is not None else "movie"
     display = " ".join(parsed.tokens) or torrent_name
+    year = parsed.year if kind == "movie" else classified_premiere_year(torrent_name)
     return Request(
         torrent_name,
         parsed.tokens,
-        parsed.year,
+        year,
         parsed.season,
         parsed.episode,
         kind,

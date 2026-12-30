@@ -16,6 +16,7 @@ from plex_queue.place import (
     cleaned_title,
     confined,
     detect_show_pack_label,
+    infer_show_year,
     general_dirs,
     is_bundled_movie,
     is_complete,
@@ -709,6 +710,56 @@ def test_movie_and_show_land_in_plex_folders(tmp_path):
     jobs, problem = plan(show, Label("show", "Example Show"), tmp_path)
     assert problem is None
     assert jobs[0].local == tmp_path / "Example Show" / "Season 01" / "Example.Show.S01E03.mkv"
+    jobs, problem = plan(
+        Download("d" * 40, "pack", "/home/ttt/Downloads", (
+            RemoteFile("Doctor.Who.S05E03.mkv", 4),
+        )),
+        Label("show", "Doctor Who", 2005, season=5),
+        tmp_path,
+    )
+    assert problem is None
+    assert jobs[0].local == (
+        tmp_path / "Doctor Who (2005)" / "Season 05" / "Doctor.Who.S05E03.mkv"
+    )
+    existing = tmp_path / "Breaking Bad" / "Season 05"
+    existing.mkdir(parents=True)
+    jobs, problem = plan(
+        Download("e" * 40, "pack", "/home/ttt/Downloads", (
+            RemoteFile("Breaking.Bad.S05E01.mkv", 4),
+        )),
+        Label("show", "Breaking Bad", 2008, season=5),
+        tmp_path,
+    )
+    assert problem is None
+    assert jobs[0].local == existing / "Breaking.Bad.S05E01.mkv"
+    classic_only = tmp_path / "classic-root" / "Doctor Who"
+    classic_only.mkdir(parents=True)
+    jobs, problem = plan(
+        Download("h" * 40, "pack", "/home/ttt/Downloads", (
+            RemoteFile("Doctor.Who.S05E03.mkv", 4),
+        )),
+        Label("show", "Doctor Who", 2005, season=5),
+        tmp_path / "classic-root",
+        allow_yearless=False,
+    )
+    assert problem is None
+    assert jobs[0].local == (
+        tmp_path / "classic-root" / "Doctor Who (2005)" / "Season 05" / "Doctor.Who.S05E03.mkv"
+    )
+    classic = tmp_path / "Doctor Who"
+    classic.mkdir()
+    (tmp_path / "Doctor Who (1963)").mkdir()
+    jobs, problem = plan(
+        Download("g" * 40, "pack", "/home/ttt/Downloads", (
+            RemoteFile("Doctor.Who.S05E04.mkv", 4),
+        )),
+        Label("show", "Doctor Who", 2005, season=5),
+        tmp_path,
+    )
+    assert problem is None
+    assert jobs[0].local == (
+        tmp_path / "Doctor Who (2005)" / "Season 05" / "Doctor.Who.S05E04.mkv"
+    )
     jobs, problem = plan(
         Download("c" * 40, "loose", "/home/ttt/Downloads", (RemoteFile("episode.mkv", 4),)),
         Label("show", "Example Show"),
@@ -1418,6 +1469,38 @@ def _importer(tmp_path, deluge, transport, plex, movies, library, free):
         library=library,
         free_of=lambda path: free,
     )
+
+
+def test_year_qualified_import_skips_yearless_folder_when_library_knows_another_year(tmp_path):
+    shows = tmp_path / "Shows"
+    (shows / "Doctor Who").mkdir(parents=True)
+    library = Library(None, [shows])
+    library.loaded = True
+    library.copies = [
+        Copy(
+            "episode", "The Tomb of the Cybermen (3)", 1963, "Doctor Who",
+            5, 3, 480, str(shows / "Doctor Who" / "Season 5" / "S05E03.avi"),
+        ),
+    ]
+    importer = _importer(
+        tmp_path, _Deluge([], set()), _Transport({}), None, [shows], library, 10 ** 12,
+    )
+    assert importer._allow_yearless_show_folder(
+        Label("show", "Doctor Who", 2005, season=5), shows,
+    ) is False
+    assert importer._allow_yearless_show_folder(
+        Label("show", "Breaking Bad", 2008, season=5), shows,
+    ) is False
+    (shows / "Doctor Who (2005)").mkdir()
+    assert infer_show_year(
+        "Doctor.Who.S05.2005.1080p", "Doctor Who", [shows], {1963, 2005},
+    ) is None
+    assert infer_show_year(
+        "Doctor.Who.2005.S05.1080p", "Doctor Who", [shows], {1963, 2005},
+    ) == 2005
+    assert infer_show_year(
+        "The.Simpsons.S30.2018.1080p", "The Simpsons", [shows], {1989},
+    ) is None
 
 
 def test_ledger_stamps_imported_at(tmp_path):

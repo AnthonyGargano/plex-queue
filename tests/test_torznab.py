@@ -22,6 +22,7 @@ SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
       <torznab:attr name="seeders" value="12"/>
       <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>
       <torznab:attr name="size" value="1000"/>
+      <torznab:attr name="imdbid" value="tt0436992"/>
     </item>
     <item>
       <title>Other.Show.S02.720p</title>
@@ -44,8 +45,10 @@ def test_parse_torznab_xml_maps_items():
     assert hits[0].info_hash == "a" * 40
     assert hits[0].seeders == 12
     assert hits[0].size == 1000
+    assert hits[0].imdb_id == "tt0436992"
     assert hits[1].info_hash == "b" * 40
     assert hits[1].seeders == 3
+    assert hits[1].imdb_id is None
 
 
 def test_normalize_info_hash_accepts_base32():

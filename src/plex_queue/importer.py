@@ -7,6 +7,7 @@ import stat
 import threading
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 
 from plex_queue.errors import public_error, redact_paths
@@ -23,13 +24,18 @@ from plex_queue.place import (
     confined,
     detect_show_pack_label,
     gb,
+    infer_show_year,
     pack_file_groups,
     parse_finished,
     plan,
     survey,
     under_roots,
 )
-from plex_queue.titles import parse_request
+from plex_queue.identity import (
+    replace_path_confirms_series,
+    series_identity_ready,
+)
+from plex_queue.titles import parse_request, phrase_match, series_year, tokenize
 from plex_queue.boost import clear_boost_siblings
 from plex_queue.upgrades import (
     RECYCLE_BIN,
@@ -135,9 +141,9 @@ class Importer:
             self._notify(notes)
         return notes
 
-    def label_and_import(self, needle: str, kind: str) -> str:
+    def label_and_import(self, needle: str, kind: str, year: int | None = None) -> str:
         with self._lock:
-            text = self._apply_label(needle, kind)
+            text = self._apply_label(needle, kind, year=year)
             notes = self._cycle()
         return "\n\n".join(part for part in [text, *notes] if part)
 
@@ -385,12 +391,32 @@ class Importer:
                 )
         from plex_queue.tidy import import_dirs
 
+        if label.kind == "show" and not label.year:
+            inferred_year = self._infer_label_year(download.name, label.title)
+            if inferred_year:
+                label = replace(label, year=inferred_year)
+                self.ledger.remember(download.hash, label)
+        if (
+            label.kind == "show"
+            and label.year
+            and not series_identity_ready(
+                label.year, download.name, ledger_year=label.year,
+            )
+        ):
+            return self._once(
+                download.hash,
+                "needs_detail",
+                f"Finished, but I cannot confirm that {download.name} is "
+                f"{label.title} ({label.year}). Left it in Deluge.",
+            ), []
         groups = pack_file_groups(download, label)
         prepared: list[tuple[Label, Path, list, str]] = []
         deferred_space: list[str] = []
         for group_label, group_files in groups:
             # replace_path only applies to the original (show/movie) label group.
-            replace = state.get("replace_path") if group_label == label else None
+            replace_path = state.get("replace_path") if group_label == label else None
+            if replace_path and not self._replace_path_confirms_label(group_label, replace_path):
+                replace_path = None
             roots, place_name = import_dirs(
                 group_label,
                 download.name,
@@ -398,7 +424,7 @@ class Importer:
                 show_dirs=self.show_dirs,
                 buckets=self.buckets,
                 library=self.library,
-                replace_path=replace,
+                replace_path=replace_path,
             )
             if not roots:
                 return self._once(
@@ -407,8 +433,11 @@ class Importer:
                     f"No {group_label.kind} folders are configured.",
                 ), []
             probe_root = Path(roots[0])
+            allow_yearless = self._allow_yearless_show_folder(group_label, probe_root)
             jobs, problem = plan(
                 download, group_label, probe_root, self.download_roots, files=group_files,
+                library_roots=roots,
+                allow_yearless=allow_yearless,
             )
             if problem:
                 return self._once(download.hash, "needs_detail", problem), []
@@ -423,8 +452,13 @@ class Importer:
                 )
                 continue
             if report.root != probe_root:
+                allow_yearless = self._allow_yearless_show_folder(
+                    group_label, report.root,
+                )
                 jobs, problem = plan(
                     download, group_label, report.root, self.download_roots, files=group_files,
+                    library_roots=roots,
+                    allow_yearless=allow_yearless,
                 )
                 if problem or not jobs:
                     return self._once(
@@ -537,6 +571,62 @@ class Importer:
             moved = f"{moved}\n" + "\n".join(sibling_notes)
         return moved, scan_folders
 
+    def _infer_label_year(self, name: str, title: str) -> int | None:
+        return infer_show_year(name, title)
+
+    def _allow_yearless_show_folder(self, label: Label, root: Path | None = None) -> bool:
+        """Reuse Title/ on this drive only with affirmative evidence for that folder."""
+        if (
+            self.library is None
+            or label.kind != "show"
+            or not label.year
+            or root is None
+        ):
+            return False
+        copies = self.library.find_if_loaded(
+            parse_request(label.title),
+        )
+        if not copies and not getattr(self.library, "loaded", False):
+            try:
+                self.library.ensure_fresh()
+            except (OSError, sqlite3.Error):
+                return False
+            copies = self.library.find_if_loaded(parse_request(label.title))
+        from plex_queue.identity import copy_confirms_series_year
+        from plex_queue.library import _year_from_show_folder
+        from plex_queue.place import under_roots
+
+        want = tuple(tokenize(label.title))
+        confirmed_yearless = False
+        root = Path(root)
+        for copy in copies or ():
+            if not copy.path or not under_roots(Path(copy.path), (root,)):
+                continue
+            raw = copy.show if copy.kind == "episode" else copy.title
+            tokens = copy.tokens or tuple(tokenize(raw or ""))
+            if want and tokens and not phrase_match(want, list(tokens)):
+                continue
+            folder_year = _year_from_show_folder(Path(copy.path))
+            if folder_year is not None:
+                continue
+            if not copy_confirms_series_year(label.year, copy):
+                return False
+            confirmed_yearless = True
+        return confirmed_yearless
+
+    def _replace_path_confirms_label(self, label: Label, replace_path: str) -> bool:
+        """Refuse a persisted replace path that is not the labeled series."""
+        if label.kind != "show" or not label.year or not replace_path:
+            return True
+        return replace_path_confirms_series(
+            label.year,
+            replace_path,
+            library=self.library,
+            title=label.title,
+            season=label.season,
+            episode=label.episode,
+        )
+
     def _retire_imported(self, download) -> str | None:
         """Remove a finished torrent whose files are already in the library."""
         state = self.ledger.state(download.hash) or {}
@@ -618,7 +708,7 @@ class Importer:
             job.local.unlink(missing_ok=True)
             raise TransferError(f"Refusing to leave a file outside {root}.")
 
-    def _apply_label(self, needle: str, kind: str) -> str:
+    def _apply_label(self, needle: str, kind: str, year: int | None = None) -> str:
         if kind not in {"movie", "show"}:
             return "Say movie or show."
         chosen, error = pick_for_removal(self.deluge.list_torrents(), needle)
@@ -626,12 +716,22 @@ class Importer:
             return error or "Nothing in Deluge matches that."
         parsed = parse_request(chosen.name)
         title = cleaned_title(chosen.name) or chosen.name
+        inferred = parsed.year if kind == "movie" else (
+            series_year(chosen.name) or self._infer_label_year(chosen.name, title)
+        )
+        if year and inferred and int(year) != int(inferred):
+            return (
+                f"{chosen.short_id} already names {inferred}, "
+                f"so I did not label it as {year}."
+            )
+        resolved = int(year) if year else inferred
         self.ledger.remember(
             chosen.hash,
-            Label(kind, title, parsed.year, parsed.season, parsed.episode),
+            Label(kind, title, resolved, parsed.season, parsed.episode),
         )
+        shown = f"{title} ({resolved})" if resolved else title
         return (
-            f"Marked {chosen.short_id} as a {kind}: {title}. "
+            f"Marked {chosen.short_id} as a {kind}: {shown}. "
             "I'll move it when it has finished and a drive has room."
         )
 
@@ -737,6 +837,13 @@ class Importer:
         for info_hash, state in awaiting:
             status = state.get("upgrade_status")
             candidates = candidate_replace_paths(state)
+            if not candidates:
+                continue
+            label = self.ledger.label(info_hash)
+            candidates = [
+                path for path in candidates
+                if label is None or self._replace_path_confirms_label(label, path)
+            ]
             if not candidates:
                 continue
             replace_path = candidates[0]
@@ -943,8 +1050,21 @@ class Importer:
                 continue
             if (self.ledger.state("__upgrade_ledger_write__") or {}).get("status") == "ledger_write_failed":
                 self.ledger.mark("__upgrade_ledger_write__", status="ok", note="")
+            drops = list(check.drops)
+            if label is not None:
+                drops = [
+                    path for path in drops
+                    if self._replace_path_confirms_label(label, str(path))
+                ]
+            if not drops:
+                self.ledger.mark(
+                    info_hash,
+                    upgrade_status="pending",
+                    new_height=new_height,
+                )
+                continue
             retired = retire_replaced_files(
-                check.drops,
+                drops,
                 new_paths,
                 self.trash_dir,
                 roots,

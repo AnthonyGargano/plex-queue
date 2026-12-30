@@ -104,6 +104,7 @@ When someone else queues a title, you get a message here: new, or replacing a lo
 /users  who is allowed
 /sort <id> movie
 /sort <id> show
+/sort <id> show 2005
 """
 
 
@@ -532,10 +533,10 @@ def build_application(
             return
         parsed = _sort_args(context.args)
         if parsed is None:
-            await reply(update, "Usage: /sort <id> movie")
+            await reply(update, "Usage: /sort <id> show 2005")
             return
-        kind, needle = parsed
-        await _sort(update, kind, needle)
+        kind, needle, year = parsed
+        await _sort(update, kind, needle, year)
 
     async def requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await allowed(update, owner_only=True):
@@ -616,13 +617,16 @@ def build_application(
             return
         await reply(update, "Usage: /subs\n/subs once")
 
-    async def _sort(update: Update, kind: str, needle: str) -> None:
+    async def _sort(update: Update, kind: str, needle: str, year: int | None = None) -> None:
         if importer is None:
             await reply(update, "Moving finished downloads is not set up.")
             return
         await _starting(update)
         await reply(update, "Checking the drives...")
-        await reply(update, await _work(lambda: importer.label_and_import(needle, kind)))
+        await reply(
+            update,
+            await _work(lambda: importer.label_and_import(needle, kind, year=year)),
+        )
 
     async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         callback = update.callback_query
@@ -829,15 +833,23 @@ def build_application(
     return app
 
 
-def _sort_args(args) -> tuple[str, str] | None:
-    if not args or len(args) != 2:
+def _sort_args(args) -> tuple[str, str, int | None] | None:
+    if not args or len(args) not in {2, 3}:
         return None
     kinds = {"movie": "movie", "film": "movie", "show": "show", "series": "show", "tv": "show"}
-    left, right = args[0].lower(), args[1].lower()
+    year = None
+    tokens = [str(arg) for arg in args]
+    if len(tokens) == 3:
+        years = [token for token in tokens if re.fullmatch(r"(?:19|20)\d{2}", token)]
+        if len(years) != 1:
+            return None
+        year = int(years[0])
+        tokens = [token for token in tokens if token != years[0]]
+    left, right = tokens[0].lower(), tokens[1].lower()
     if left in kinds and re.fullmatch(r"[0-9a-f]{6,40}", right):
-        return kinds[left], right
+        return kinds[left], right, year
     if right in kinds and re.fullmatch(r"[0-9a-f]{6,40}", left):
-        return kinds[right], left
+        return kinds[right], left, year
     return None
 
 
