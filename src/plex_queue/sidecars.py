@@ -563,6 +563,39 @@ def plan_carry(
     return moves, duplicates, left
 
 
+def matched_subtitles(
+    old_videos: list[Path] | tuple[Path, ...],
+    subtitles: list[Path] | tuple[Path, ...],
+    *,
+    solo: bool,
+) -> set[str]:
+    """Normcased subtitle paths owned by ``old_videos`` in the same folder."""
+    owned: set[str] = set()
+    stems = [video.stem for video in old_videos]
+    for old_video in old_videos:
+        old_dir = old_video.parent
+        old_stem = old_video.stem
+        longer = [
+            stem for stem in stems
+            if len(stem) > len(old_stem) and stem.casefold().startswith(old_stem.casefold())
+        ]
+        own_code = _episode_code(old_stem)
+        own_tokens = set(_tokens(old_stem))
+        own_title, _own_years = _title_part(old_stem)
+        for sub in subtitles:
+            if path_key(sub.parent) == path_key(old_dir):
+                tail = _matched_tail(sub, old_stem)
+                if tail is not None:
+                    if not any(_matched_tail(sub, stem) is not None for stem in longer):
+                        owned.add(path_key(sub))
+                    continue
+            if _in_own_subfolder(sub, old_dir, old_stem) or (
+                solo and _fits_solo(sub, old_dir, own_code, own_tokens, own_title)
+            ):
+                owned.add(path_key(sub))
+    return owned
+
+
 def _episode_code(text: str) -> tuple[int, int] | None:
     matched = _EPISODE_CODE.search(text or "")
     if not matched:
@@ -805,7 +838,11 @@ def remove_folder(folder: Path, roots, trash_dir: Path | None, *, recycle: bool 
     """Recycle (or move to trash_dir) a junk-only folder tree."""
     if holds_root(folder, roots) or not under_roots(folder, roots) or is_link_or_junction(folder):
         raise OSError("Refusing to remove that folder.")
-    use_recycle = sys.platform == "win32" if recycle is None else recycle
+    # Prefer trash_dir (a plain move) over the Recycle Bin: send2trash runs with
+    # confirmations off, so an item the bin cannot hold may be deleted permanently.
+    use_recycle = (
+        sys.platform == "win32" and trash_dir is None if recycle is None else recycle
+    )
     if use_recycle:
         try:
             from send2trash import send2trash

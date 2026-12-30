@@ -89,7 +89,12 @@ import:
   every_minutes: 10
   # Leave at least this much free on the drive after the copy.
   margin_gb: 2
-  # Optional on Windows (/drop uses the Recycle Bin). Required elsewhere.
+  # Automatically move replaced lower-quality copies into trash_dir
+  # once Plex confirms the higher-quality copy on the same library item.
+  # Set false to wait for manual /upgrades + /drop instead.
+  auto_drop_upgrades: true
+  # Required for automatic drops (a plain move that can never delete). Without it,
+  # Windows falls back to the Recycle Bin for manual /drop only.
   trash_dir: 'D:\Movies\_trash'
   movies:
     - 'D:\Movies'

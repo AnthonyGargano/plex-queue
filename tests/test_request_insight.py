@@ -28,7 +28,9 @@ def test_backlog_counts_live_downloads_and_files_waiting_on_plex(tmp_path, monke
     from plex_queue.importer import Importer
 
     captured = {}
+    deluge_counts = {}
     monkeypatch.setattr(importer_mod, "record_backlog", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(importer_mod, "record_deluge", lambda **kwargs: deluge_counts.update(kwargs))
     ledger = Ledger(tmp_path / "imports.json")
     live = "ab" * 20
     gone = "cd" * 20
@@ -36,14 +38,62 @@ def test_backlog_counts_live_downloads_and_files_waiting_on_plex(tmp_path, monke
     for digest, title in ((live, "Live"), (gone, "Gone"), (copied, "Disk")):
         ledger.remember(digest, Label("movie", title, 2020), requested_by=1, requester_name="Sam")
     ledger.mark(copied, status="imported", copied_at="2026-01-01T00:00:00+00:00", dest=str(tmp_path / "Disk"))
+    legacy = "99" * 20
+    ledger.remember(legacy, Label("movie", "The Whale", 2022), requested_by=1, requester_name="Sam")
+    ledger.mark(legacy, status="imported")
 
     class Deluge:
         def list_torrents(self):
-            return [type("Torrent", (), {"hash": live})()]
+            return [
+                type("Torrent", (), {
+                    "hash": live, "name": "Live.2020.1080p", "state": "Downloading", "progress": 40.0,
+                })(),
+                type("Torrent", (), {
+                    "hash": "11" * 20, "name": "Waiting.Show.S01", "state": "Queued", "progress": 0.0,
+                })(),
+                type("Torrent", (), {
+                    "hash": "22" * 20, "name": "Done.Movie.2019", "state": "Seeding", "progress": 100.0,
+                })(),
+            ]
 
     holder = type("Holder", (), {"ledger": ledger, "deluge": Deluge()})()
     Importer._publish_backlog(holder)
     assert captured == {"downloading": 1, "awaiting_plex": 1}
+    assert deluge_counts == {"active": 1, "queued": 1, "done": 1}
+
+
+def test_queue_snapshot_lists_active_queued_and_done(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from plex_queue import importer as importer_mod
+    from plex_queue.importer import Importer
+
+    caplog.set_level(logging.INFO, logger="plex_queue.events")
+    monkeypatch.setattr(importer_mod, "record_backlog", lambda **kwargs: None)
+    monkeypatch.setattr(importer_mod, "record_deluge", lambda **kwargs: None)
+    ledger = Ledger(tmp_path / "imports.json")
+
+    class Deluge:
+        def list_torrents(self):
+            return [
+                type("Torrent", (), {
+                    "hash": "aa" * 20, "name": "Now.Playing.2024", "state": "Downloading", "progress": 12.0,
+                })(),
+                type("Torrent", (), {
+                    "hash": "bb" * 20, "name": "Later.Show.S02", "state": "Queued", "progress": 0.0,
+                })(),
+            ]
+
+    holder = type("Holder", (), {"ledger": ledger, "deluge": Deluge()})()
+    Importer._publish_backlog(holder)
+    snaps = [row for row in _events(caplog) if row.get("event") == "queue.snapshot"]
+    assert snaps
+    snap = snaps[-1]
+    assert snap["active"] == 1
+    assert snap["queued"] == 1
+    assert snap["done"] == 0
+    assert snap["active_titles"] == ["aaaaaa 12% Now.Playing.2024"]
+    assert snap["queued_titles"] == ["bbbbbb 0% Later.Show.S02"]
 
 
 def test_request_outcome_buckets():
@@ -285,3 +335,158 @@ def test_import_times_download_copy_and_plex(tmp_path, caplog):
     assert on_plex["files"] == 1
     assert on_plex["duration_ms"] >= 0
     assert str(movies) not in json.dumps(on_plex)
+
+
+def test_plex_arrival_follows_the_same_file_after_a_shelf_move(tmp_path):
+    from plex_queue.importer import Importer
+
+    movies = tmp_path / "Movies"
+    kids = tmp_path / "Kids"
+    movies.mkdir()
+    kids.mkdir()
+    old = movies / "Offer (2022)" / "Offer.2022.mkv"
+    new_dir = kids / "Offer (2022)"
+    new_dir.mkdir(parents=True)
+    landed = new_dir / "Offer.2022.mkv"
+    landed.write_bytes(b"video")
+    digest = "ab" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(digest, Label("movie", "Offer", 2022), requested_by=1, requester_name="Sam")
+    ledger.mark(
+        digest,
+        status="imported",
+        copied_at="2026-01-01T00:00:00+00:00",
+        dest=str(new_dir),
+        insight_paths=[str(old)],
+        requested_at="2026-01-01T00:00:00+00:00",
+    )
+    db = tmp_path / "plex.db"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, deleted_at INTEGER);
+        CREATE TABLE media_items (
+            id INTEGER PRIMARY KEY, metadata_item_id INTEGER,
+            deleted_at INTEGER, width INTEGER, height INTEGER
+        );
+        CREATE TABLE media_parts (
+            id INTEGER PRIMARY KEY, media_item_id INTEGER,
+            deleted_at INTEGER, file TEXT
+        );
+        """
+    )
+    connection.execute("INSERT INTO metadata_items (id, deleted_at) VALUES (1, NULL)")
+    connection.execute(
+        "INSERT INTO media_items (id, metadata_item_id, deleted_at, width, height) "
+        "VALUES (1, 1, NULL, 1920, 1080)"
+    )
+    connection.execute(
+        "INSERT INTO media_parts (id, media_item_id, deleted_at, file) VALUES (1, 1, NULL, ?)",
+        (str(landed),),
+    )
+    connection.commit()
+    connection.close()
+    importer = Importer(
+        deluge=None,
+        ledger=ledger,
+        movie_dirs=[movies, kids],
+        show_dirs=[],
+        margin=0,
+        transport=None,
+        plex=None,
+        notify=lambda text: None,
+        reachable=lambda: False,
+        plex_db=db,
+    )
+    importer._note_plex_arrivals()
+    assert ledger.state(digest)["plex_seen_at"]
+
+
+def test_plex_arrival_finds_a_moved_file_when_dest_is_stale(tmp_path):
+    from plex_queue.importer import Importer
+
+    movies = tmp_path / "Movies"
+    kids = tmp_path / "Kids"
+    movies.mkdir()
+    kids.mkdir()
+    old_dir = movies / "Offer (2022)"
+    old = old_dir / "Offer.2022.mkv"
+    new_dir = kids / "Offer (2022)"
+    new_dir.mkdir(parents=True)
+    landed = new_dir / "Offer.2022.mkv"
+    landed.write_bytes(b"video")
+    digest = "cd" * 20
+    ledger = Ledger(tmp_path / "imports.json")
+    ledger.remember(digest, Label("movie", "Offer", 2022), requested_by=1, requester_name="Sam")
+    ledger.mark(
+        digest,
+        status="imported",
+        copied_at="2026-01-01T00:00:00+00:00",
+        dest=str(old_dir),
+        insight_paths=[str(old)],
+    )
+    db = tmp_path / "plex.db"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, deleted_at INTEGER);
+        CREATE TABLE media_items (
+            id INTEGER PRIMARY KEY, metadata_item_id INTEGER,
+            deleted_at INTEGER, width INTEGER, height INTEGER
+        );
+        CREATE TABLE media_parts (
+            id INTEGER PRIMARY KEY, media_item_id INTEGER,
+            deleted_at INTEGER, file TEXT
+        );
+        """
+    )
+    connection.execute("INSERT INTO metadata_items (id, deleted_at) VALUES (1, NULL)")
+    connection.execute(
+        "INSERT INTO media_items (id, metadata_item_id, deleted_at, width, height) "
+        "VALUES (1, 1, NULL, 1920, 1080)"
+    )
+    connection.execute(
+        "INSERT INTO media_parts (id, media_item_id, deleted_at, file) VALUES (1, 1, NULL, ?)",
+        (str(landed),),
+    )
+    connection.commit()
+    connection.close()
+    importer = Importer(
+        deluge=None,
+        ledger=ledger,
+        movie_dirs=[movies, kids],
+        show_dirs=[],
+        margin=0,
+        transport=None,
+        plex=None,
+        notify=lambda text: None,
+        reachable=lambda: False,
+        plex_db=db,
+    )
+    importer._note_plex_arrivals()
+    assert ledger.state(digest)["plex_seen_at"]
+
+
+def test_backlog_still_counts_plex_wait_when_deluge_is_down(tmp_path, monkeypatch):
+    from plex_queue import importer as importer_mod
+    from plex_queue.importer import Importer
+
+    captured = {}
+    monkeypatch.setattr(
+        importer_mod, "record_awaiting_plex", lambda count: captured.update(awaiting_plex=count),
+    )
+    monkeypatch.setattr(
+        importer_mod, "record_backlog", lambda **kwargs: captured.update(backlog=kwargs),
+    )
+    ledger = Ledger(tmp_path / "imports.json")
+    digest = "ef" * 20
+    ledger.remember(digest, Label("movie", "Disk", 2020), requested_by=1, requester_name="Sam")
+    ledger.mark(digest, status="imported", copied_at="2026-01-01T00:00:00+00:00")
+
+    class Deluge:
+        def list_torrents(self):
+            raise OSError("vm down")
+
+    holder = type("Holder", (), {"ledger": ledger, "deluge": Deluge()})()
+    Importer._publish_backlog(holder)
+    assert captured == {"awaiting_plex": 1}

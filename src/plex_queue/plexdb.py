@@ -57,16 +57,8 @@ def _connect(path: Path) -> sqlite3.Connection:
         uri=True,
         timeout=_BUSY_MS / 1000,
     )
-    try:
-        connection.execute(f"PRAGMA busy_timeout={_BUSY_MS}")
-        connection.execute("PRAGMA query_only=ON")
-        # SQLite can open a non-database file and execute a constant expression
-        # without reading it. Force a lightweight schema read before the caller
-        # runs, so invalid files fail consistently without a full integrity scan.
-        connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-    except BaseException:
-        connection.close()
-        raise
+    connection.execute(f"PRAGMA busy_timeout={_BUSY_MS}")
+    connection.execute("PRAGMA query_only=ON")
     return connection
 
 

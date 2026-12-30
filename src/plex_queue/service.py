@@ -24,7 +24,15 @@ from plex_queue.boost import (
     title_group_key_from_label,
     title_key_is_precise,
 )
-from plex_queue.decide import AlreadyHave, Enqueue, NoUpgrade, NothingFound, UnknownQuality, decide
+from plex_queue.decide import (
+    AlreadyHave,
+    Enqueue,
+    NoUpgrade,
+    NothingFound,
+    UnknownQuality,
+    decide,
+    replaceable_copies,
+)
 from plex_queue.errors import public_error, redact_paths
 from plex_queue.imdb import Identity, fetch_collection, fetch_imdb, infer_kind
 from plex_queue.library import fill_heights
@@ -53,7 +61,16 @@ from plex_queue.tidy import (
     upgrade_replace_paths,
 )
 from plex_queue.tidy_select import filter_confidence, parse_batch_ex, select_rows
-from plex_queue.upgrades import RECYCLE_BIN, move_to_trash, path_key
+from plex_queue.upgrades import (
+    RECYCLE_BIN,
+    merge_trash_paths,
+    candidate_replace_paths,
+    confirmed_upgrade_drops,
+    move_to_trash,
+    path_key,
+    retire_replaced_files,
+)
+import os
 import shutil
 
 def _tidy_kind_label(kind: str, confidence: str | None = None) -> str:
@@ -569,6 +586,13 @@ class Service:
                         season=parsed.season if season_coverage else None,
                         reveal_paths=not as_guest,
                     )
+                replacing_all = (
+                    replaceable_copies(
+                        latest, self.min_height, season_coverage=season_coverage,
+                    )
+                    if decision.replacing is not None
+                    else []
+                )
                 existing = _already_in_deluge(
                     self.deluge.list_torrents(),
                     decision.hit,
@@ -579,6 +603,7 @@ class Service:
                 if existing:
                     self._remember(
                         existing.hash, parsed, display, decision.replacing,
+                        replacing_all=replacing_all,
                         requester=self._orphan_requester(existing.hash),
                     )
                     shown = _pretty_name(existing.name)
@@ -598,6 +623,7 @@ class Service:
                 self._spent()
                 self._remember(
                     decision.hit.info_hash, parsed, display, decision.replacing,
+                    replacing_all=replacing_all,
                     requester=self._requester(),
                     count_as_queued=True,
                 )
@@ -1122,13 +1148,14 @@ class Service:
             state = self.ledger.state(primary.hash) or {}
             for item in live_group:
                 row = self.ledger.state(item.hash) or {}
-                if row.get("replace_path"):
+                if row.get("replace_path") or row.get("replace_paths"):
                     state = row
                     primary = item
                     break
             replacing = None
             replace_path = state.get("replace_path")
             replace_height = state.get("replace_height")
+            prior_replace_paths = candidate_replace_paths(state)
             if replace_path:
                 replacing = Copy(
                     "movie" if parsed.kind == "movie" else "episode",
@@ -1146,6 +1173,7 @@ class Service:
                 parsed,
                 display,
                 replacing,
+                replace_paths=prior_replace_paths or None,
                 episode=parsed.episode,
                 requester=int(state["requested_by"]) if state.get("requested_by") else None,
                 requester_name=str(state.get("requester_name") or "") or None,
@@ -1237,10 +1265,12 @@ class Service:
                 status = state.get("upgrade_status")
                 if status not in self._REVIEW_STATUSES:
                     continue
-                replace_path = state.get("replace_path")
-                if replace_path and not Path(replace_path).is_file():
+                candidates = candidate_replace_paths(state)
+                live = [path for path in candidates if os.path.lexists(path)]
+                if candidates and not live:
                     self.ledger.mark(digest, upgrade_status="gone")
                     continue
+                replace_path = live[0] if live else state.get("replace_path")
                 label = self.ledger.label(digest)
                 title = label.title if label else digest[:6]
                 if label and label.year:
@@ -1253,6 +1283,8 @@ class Service:
                 else:
                     new_label = "?"
                 old_name = Path(str(replace_path or "")).name or "(missing)"
+                if len(live) > 1:
+                    old_name = f"{old_name} (+{len(live) - 1} more)"
                 short = digest[:6]
                 line = (
                     f"id {short}\n"
@@ -1273,17 +1305,16 @@ class Service:
                 "Ready to retire old lower-quality files.\n"
                 "The id is the 6-character code after \"id\".\n"
                 "Example: /drop 58e38a   or   /keep 58e38a\n"
-                "/drop moves the old file to the Recycle Bin (Windows) "
-                "or import.trash_dir elsewhere — not a hard delete.\n"
+                "/drop moves the old file into import.trash_dir "
+                "(or the Windows Recycle Bin when none is set) — not a hard delete.\n"
                 "/keep leaves the old file and clears it from this list.\n\n"
                 + "\n\n".join(ready)
             )
         if stuck:
             parts.append(
-                "Waiting — not ready to /drop yet.\n"
-                "Plex has not confirmed the new file on the same library item "
-                "(still scanning, or new files landed in a different folder).\n"
-                "Run /import after Plex finishes analyzing, or /keep <id>.\n\n"
+                "In flight — lower-quality copies will drop automatically once "
+                "Plex confirms the higher-quality copy on the same library item.\n"
+                "Use /keep <id> if you want to keep the old copy instead.\n\n"
                 + "\n\n".join(stuck)
             )
         return "\n\n".join(parts)
@@ -1294,48 +1325,121 @@ class Service:
         if self.ledger is None:
             return "Upgrade review is not set up."
         with self._lock:
-            digest, state, error = self._find_upgrade(needle, {"pending"})
+            digest, state, error = self._find_upgrade(needle, {"pending", "trashing"})
             if error or digest is None or state is None:
                 return error or "Nothing matched that upgrade id."
-            replace_path = state.get("replace_path")
-            if not replace_path:
+            if state.get("upgrade_status") == "trashing":
+                return "That upgrade is already retiring the old copy right now."
+            candidates = candidate_replace_paths(state)
+            if not candidates:
                 return "That upgrade has no old file path recorded."
-            if not Path(replace_path).is_file():
-                self._clear_replace_siblings(digest, replace_path, "gone")
+            live = [Path(path) for path in candidates if os.path.lexists(path)]
+            if not live:
+                self._clear_replace_siblings(digest, candidates, "gone")
+                self.ledger.mark(digest, upgrade_status="gone")
                 self.ledger.flush()
                 return "That old library file is already gone. Cleared it from the list."
             label = self.ledger.label(digest)
-            try:
-                dest = move_to_trash(
-                    Path(replace_path),
-                    self.trash_dir,
-                    self.roots,
-                    title=label.title if label else "",
-                    year=label.year if label else None,
+            new_paths = list(state.get("new_paths") or [])
+            drops = list(live)
+            if (
+                self.plex_db is not None
+                and self.plex_db.exists()
+                and new_paths
+                and label is not None
+                and label.kind == "show"
+                and label.season is not None
+                and label.episode is None
+            ):
+                try:
+                    check = confirmed_upgrade_drops(
+                        self.plex_db,
+                        new_paths,
+                        self.min_height,
+                        replace_path=candidates[0],
+                        replace_paths=candidates,
+                        replace_height=state.get("replace_height")
+                        if isinstance(state.get("replace_height"), int)
+                        else None,
+                        roots=self.roots,
+                        season_pack=True,
+                        prev_indexed_count=len(new_paths),
+                    )
+                except (OSError, sqlite3.Error):
+                    log.debug("service.drop_upgrade: plex_db read skipped", exc_info=True)
+                else:
+                    if check.status == "ready" and check.drops:
+                        drops = list(check.drops)
+            claimed_row = self.ledger.claim_upgrade_drop(digest, {"pending"})
+            if claimed_row is None:
+                return "That upgrade was already handled."
+            retired = retire_replaced_files(
+                drops,
+                new_paths,
+                self.trash_dir,
+                self.roots,
+                title=label.title if label else "",
+                year=label.year if label else None,
+            )
+            if retired.trashed:
+                self.library.forget_files([src for src, _dest in retired.trashed])
+            if retired.refresh_dirs and self.plex is not None:
+                try:
+                    self.plex.refresh_dirs(list(retired.refresh_dirs))
+                except Exception:
+                    log.warning("service.Service.drop_upgrade: Plex scan failed", exc_info=True)
+            if retired.failed:
+                err_text = public_error(OSError(retired.failed[0][1]))
+                moved = merge_trash_paths(claimed_row, retired.trashed)
+                self.ledger.mark(
+                    digest,
+                    upgrade_status="pending",
+                    upgrade_drop_error=err_text,
+                    trash_paths=moved or None,
                 )
-            except OSError as exc:
-                log.warning("service.Service.drop_upgrade: handled OSError", exc_info=True)
-                return f"Could not move the old file: {public_error(exc)}"
+                if retired.trashed:
+                    self._clear_replace_siblings(
+                        digest, [str(src) for src, _d in retired.trashed], "gone",
+                    )
+                self.ledger.flush()
+                partial = (
+                    f" ({len(retired.trashed)} other old file(s) were already moved.)"
+                    if retired.trashed else ""
+                )
+                return f"Could not move the old file: {err_text}{partial}"
+            trash_dests = merge_trash_paths(claimed_row, retired.trashed)
+            dest = retired.trashed[0][1] if retired.trashed else RECYCLE_BIN
             self.ledger.mark(
                 digest,
-                upgrade_status="trashed",
-                trash_path=str(dest),
+                upgrade_status="trashed" if trash_dests else "gone",
+                trash_path=trash_dests[0] if trash_dests else "",
+                trash_paths=trash_dests or None,
+                upgrade_drop_error=None,
             )
-            self._clear_replace_siblings(digest, replace_path, "gone")
+            self._clear_replace_siblings(
+                digest,
+                [str(src) for src, _d in retired.trashed],
+                "gone",
+            )
             self.ledger.flush()
+            all_recycled = all(d == RECYCLE_BIN for _s, d in retired.trashed)
             emit(
                 "upgrade.drop",
                 status="ok",
                 torrent_id=digest[:8],
                 user_id=user_id,
-                recycle=dest == RECYCLE_BIN,
+                auto=False,
+                files=len(retired.trashed),
+                recycle=all_recycled,
             )
+        count = len(retired.trashed)
+        noun = "old copy" if count <= 1 else f"{count} old episode files"
         if dest == RECYCLE_BIN:
             return (
-                "Moved old copy to the Windows Recycle Bin.\n"
+                f"Moved {noun} to the Windows Recycle Bin.\n"
                 "Empty the Recycle Bin when you're sure."
             )
-        return f"Moved old copy to trash:\n{dest}\nDelete it yourself when you're sure."
+        return f"Moved {noun} to trash:\n{dest}\nDelete it yourself when you're sure."
 
     def keep_upgrade(self, needle: str, user_id: int = 0) -> str:
         if self.access is None or not self.access.is_owner(user_id):
@@ -1343,11 +1447,13 @@ class Service:
         if self.ledger is None:
             return "Upgrade review is not set up."
         with self._lock:
-            digest, state, error = self._find_upgrade(needle, self._REVIEW_STATUSES)
+            digest, state, error = self._find_upgrade(
+                needle, self._REVIEW_STATUSES | {"trashing"},
+            )
             if error or digest is None or state is None:
                 return error or "Nothing matched that upgrade id."
-            self.ledger.mark(digest, upgrade_status="kept")
-            self.ledger.flush()
+            if not self.ledger.keep_upgrade_if_open(digest, self._REVIEW_STATUSES):
+                return "That upgrade is already retiring the old copy right now."
             old = Path(str(state.get("replace_path") or "")).name or "old copy"
         return f"Kept {old}. Removed from the upgrade list."
 
@@ -1369,8 +1475,13 @@ class Service:
             return None, None, "That id matches more than one upgrade. Use more characters."
         return matches[0][0], matches[0][1], None
 
-    def _clear_replace_siblings(self, kept: str, replace_path: str, status: str) -> None:
-        old_key = path_key(replace_path)
+    def _clear_replace_siblings(
+        self, kept: str, replace_paths: str | list[str], status: str,
+    ) -> None:
+        raw = [replace_paths] if isinstance(replace_paths, str) else list(replace_paths)
+        old_keys = {path_key(path) for path in raw if path}
+        if not old_keys:
+            return
         for digest, state in self.ledger.states().items():
             if digest == kept:
                 continue
@@ -1378,7 +1489,8 @@ class Service:
                 "pending", "awaiting_import", "awaiting_plex", "needs_video",
             }:
                 continue
-            if path_key(str(state.get("replace_path") or "")) == old_key:
+            other = candidate_replace_paths(state)
+            if other and all(path_key(path) in old_keys for path in other):
                 self.ledger.mark(digest, upgrade_status=status)
 
     def _noted(self, text: str) -> str:
@@ -2022,6 +2134,8 @@ class Service:
         display: str,
         replacing=None,
         *,
+        replacing_all=None,
+        replace_paths: list[str] | tuple[str, ...] | None = None,
         episode: int | None = None,
         requester: int | None = None,
         requester_name: str | None = None,
@@ -2041,12 +2155,38 @@ class Service:
         title = display or " ".join(parsed.tokens)
         replace_path = None
         replace_height = None
+        roots = self.roots or tuple(getattr(self.library, "roots", ()) or ())
         if replacing is not None and getattr(replacing, "path", None):
             candidate = Path(replacing.path)
-            roots = self.roots or tuple(getattr(self.library, "roots", ()) or ())
             if roots and under_roots(candidate, roots):
                 replace_path = str(candidate)
                 replace_height = replacing.height
+        extra_paths: list[str] = []
+        seen_keys: set[str] = set()
+        if replace_path:
+            extra_paths.append(replace_path)
+            seen_keys.add(path_key(replace_path))
+        for copy in replacing_all or ():
+            raw = getattr(copy, "path", None)
+            if not raw:
+                continue
+            cand = Path(raw)
+            key = path_key(cand)
+            if key in seen_keys:
+                continue
+            if roots and under_roots(cand, roots):
+                seen_keys.add(key)
+                extra_paths.append(str(cand))
+        for raw in replace_paths or ():
+            if not raw:
+                continue
+            cand = Path(str(raw))
+            key = path_key(cand)
+            if key in seen_keys:
+                continue
+            if roots and under_roots(cand, roots):
+                seen_keys.add(key)
+                extra_paths.append(str(cand))
         ep = parsed.episode if episode is None else episode
         already_requested = False
         if requester and self.ledger is not None:
@@ -2070,6 +2210,7 @@ class Service:
                 info_hash,
                 Label(parsed.kind, title, parsed.year, parsed.season, ep),
                 replace_path=replace_path,
+                replace_paths=extra_paths if len(extra_paths) > 1 else None,
                 replace_height=replace_height,
                 requested_by=requester,
                 requester_name=requester_name,

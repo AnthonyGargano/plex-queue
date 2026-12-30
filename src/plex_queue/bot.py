@@ -62,7 +62,7 @@ A lower copy queues a higher-quality one when a release exists.
 A title you don't have is queued.
 
 Finished downloads land on the shelf that title already uses (kids, documentary, standup, and the others) when that is clear, otherwise on the movie or show drive with enough free space. The VM copy is removed and Plex is scanned.
-After Plex is serving the new higher-quality file, the owner can /upgrades and /drop the old copy to the Recycle Bin (not hard-deleted).
+Once Plex confirms a higher-quality upgrade on the same library item, the old lower-quality copy is moved into import.trash_dir automatically (not hard-deleted).
 """
 
 CHOOSE = InlineKeyboardMarkup(
@@ -77,8 +77,8 @@ OWNER_HELP = """\
 /rmdata <id>  remove from Deluge and delete the files
 /scan  reread local Plex DB and the drives (no PMS full scan)
 /refresh  stop in-progress PMS scans, fully rescan every section (progress), then reread
-/upgrades  lower-quality copies ready to retire after a confirmed upgrade
-/drop <id>  move that old copy to the Recycle Bin (Windows)
+/upgrades  in-flight or stuck quality upgrades (confirmed ones drop automatically)
+/drop <id>  retire a pending old copy manually
 /keep <id>  leave the old copy and clear it from the list
 /tidy  audit library (duplicates, orphans, misplaced, release-junk renames)
 /tidy list moves|renames|dupes|weak|orphans  browse ledger (same indexes as apply)
@@ -109,9 +109,7 @@ When someone else queues a title, you get a message here: new, or replacing a lo
 
 class Limiter:
     def __init__(self) -> None:
-        # Keep reservation identity independent of the clock (multiple requests
-        # can arrive in the same tick). Each entry holds its whole cost.
-        self._hits: dict[int, list[tuple[object, float, int]]] = defaultdict(list)
+        self._hits: dict[int, list[float]] = defaultdict(list)
         # Request budgets are checked from worker threads as well as the event loop.
         self._lock = threading.Lock()
 
@@ -120,38 +118,37 @@ class Limiter:
 
     def reserve(
         self, user_id: int, limit: int, window: int = 3600, cost: int = 1,
-    ) -> object | None:
+    ) -> float | None:
         """Record hit(s) if they fit. Returns a token for ``refund``, or None if full."""
+        now = time.monotonic()
         with self._lock:
-            now = time.monotonic()
-            recent = [hit for hit in self._hits[user_id] if now - hit[1] < window]
+            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
             need = max(1, int(cost))
-            if sum(hit[2] for hit in recent) + need > limit:
+            if len(recent) + need > limit:
                 self._hits[user_id] = recent
                 return None
-            token = object()
-            recent.append((token, now, need))
+            recent.extend([now] * need)
             self._hits[user_id] = recent
-            return token
+            return now
 
-    def refund(self, user_id: int, token: object) -> None:
-        """Give back only the reservation identified by this token, once.
+    def refund(self, user_id: int, token: float) -> None:
+        """Give back exactly the hit that ``reserve`` recorded (by its token).
 
-        A reservation that already aged out of the window is simply gone.
-        Other in-flight reservations for the same user are never touched.
+        A hit that already aged out of the window is simply gone. Other in-flight
+        hits for the same user are never touched.
         """
         with self._lock:
             hits = self._hits.get(user_id)
-            if hits:
-                self._hits[user_id] = [hit for hit in hits if hit[0] is not token]
+            if hits and token in hits:
+                hits.remove(token)
 
     def available(self, user_id: int, limit: int, window: int = 3600) -> int:
         """How many more hits fit in the window (without recording any)."""
+        now = time.monotonic()
         with self._lock:
-            now = time.monotonic()
-            recent = [hit for hit in self._hits[user_id] if now - hit[1] < window]
+            recent = [stamp for stamp in self._hits[user_id] if now - stamp < window]
             self._hits[user_id] = recent
-            return max(0, limit - sum(hit[2] for hit in recent))
+            return max(0, limit - len(recent))
 
 
 LOOKUP_BUSY = "You're sending requests very quickly. Try again in a few minutes."
@@ -760,22 +757,27 @@ def build_application(
             return await asyncio.to_thread(func)
         except DelugeError as exc:
             log.warning("deluge: %s: %s", type(exc).__name__, exc, exc_info=True)
+            emit("bot.error", status="error", kind="deluge", error=public_error(exc))
             return public_error(exc)
         except OSError as exc:
             if tidy or str(exc).startswith("Plex database"):
                 log.warning("plex/tidy failed: %s", exc, exc_info=True)
+                emit("bot.error", status="error", kind="plex", error=public_error(exc))
                 return public_error(exc)
             log.warning(
                 "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
             )
+            emit("bot.error", status="error", kind="search", error=public_error(exc))
             return "The search index didn't answer. Try again in a minute."
         except (urllib.error.URLError, TimeoutError) as exc:
             log.warning(
                 "search failed (%s): %s", type(exc).__name__, exc, exc_info=True,
             )
+            emit("bot.error", status="error", kind="search", error=public_error(exc))
             return "The search index didn't answer. Try again in a minute."
-        except Exception:
+        except Exception as exc:
             log.exception("request failed")
+            emit("bot.error", status="error", kind="request", error=public_error(exc))
             return "Something went wrong. The details are in the bot log."
 
     async def active(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

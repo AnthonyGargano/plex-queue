@@ -402,17 +402,159 @@ def test_search_endpoint_rejects_private_http():
     ).startswith("https://")
 
 
+def test_search_endpoint_rejects_cgnat_literal_and_dns(monkeypatch):
+    import pytest
+    from plex_queue import config as config_mod
+    from plex_queue import public_dns
+
+    with pytest.raises(SystemExit, match="private|special"):
+        config_mod.validate_search_endpoint("https://100.64.0.1/q.php", resolve=False)
+    with pytest.raises(SystemExit, match="private|special"):
+        config_mod.validate_search_endpoint("https://[::ffff:100.64.0.1]/q.php", resolve=False)
+    monkeypatch.setattr(
+        public_dns.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(0, 0, 0, 0, ("100.64.0.1", 443))],
+    )
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], True))
+    with pytest.raises(SystemExit, match="private|special"):
+        config_mod.validate_search_endpoint("https://tailscale.example/q.php", resolve=True)
+
+
 def test_search_endpoint_rejects_dns_to_private(monkeypatch):
     import pytest
     from plex_queue import config as config_mod
+    from plex_queue import public_dns
 
     monkeypatch.setattr(
-        config_mod.socket,
+        public_dns.socket,
         "getaddrinfo",
         lambda *args, **kwargs: [(0, 0, 0, 0, ("10.0.0.8", 443))],
     )
+    monkeypatch.setattr(public_dns, "_doh_public_addresses", lambda host: ([], True))
     with pytest.raises(SystemExit, match="private|special"):
         config_mod.validate_search_endpoint("https://evil.example/q.php", resolve=True)
+
+
+def test_search_endpoint_accepts_vpn_dns_when_doh_is_public(monkeypatch):
+    from plex_queue import config as config_mod
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        public_dns.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(0, 0, 0, 0, ("10.0.1.112", 443))],
+    )
+    monkeypatch.setattr(
+        public_dns, "_doh_public_addresses", lambda host: (["104.21.62.171"], True),
+    )
+    assert config_mod.validate_search_endpoint(
+        "https://apibay.org/q.php", resolve=True
+    ).startswith("https://")
+
+
+def test_resolve_public_ip_prefers_ipv4_system_answer(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        public_dns.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (0, 0, 0, 0, ("2606:4700:4700::1111", 443, 0, 0)),
+            (0, 0, 0, 0, ("104.21.62.171", 443)),
+        ],
+    )
+    assert public_dns.resolve_public_ip("apibay.org") == "104.21.62.171"
+
+
+def test_doh_malformed_status_fails_closed(monkeypatch):
+    from plex_queue import public_dns
+
+    class _Resp:
+        status = 200
+
+        def read(self, _n):
+            return b'{"Status":"nope","Answer":"bad"}'
+
+        def close(self):
+            return None
+
+    class _Conn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            return None
+
+        def getresponse(self):
+            return _Resp()
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(public_dns, "_DohHTTPSConnection", _Conn)
+    assert public_dns._doh_query("1.1.1.1", "apibay.org", "A") is None
+
+
+def test_resolve_public_ip_pins_doh_address_not_vpn_answer(monkeypatch):
+    from plex_queue import public_dns
+
+    monkeypatch.setattr(
+        public_dns.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(0, 0, 0, 0, ("10.0.1.112", 443))],
+    )
+    monkeypatch.setattr(
+        public_dns, "_doh_public_addresses", lambda host: (["104.21.62.171"], True),
+    )
+    assert public_dns.resolve_public_ip("apibay.org") == "104.21.62.171"
+
+
+def test_doh_nxdomain_is_a_completed_empty_lookup(monkeypatch):
+    from plex_queue import public_dns
+
+    class _Resp:
+        status = 200
+
+        def read(self, _n):
+            return b'{"Status":3}'
+
+        def close(self):
+            return None
+
+    class _Conn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            return None
+
+        def getresponse(self):
+            return _Resp()
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(public_dns, "_DohHTTPSConnection", _Conn)
+    assert public_dns._doh_query("1.1.1.1", "missing.example", "A") == []
+
+
+def test_doh_timeout_does_not_fall_through_to_ipv6(monkeypatch):
+    from plex_queue import public_dns
+
+    calls = []
+
+    def fake_query(server, host, record_type):
+        calls.append(record_type)
+        if record_type == "A":
+            return None
+        return ["2001:db8::1"]
+
+    monkeypatch.setattr(public_dns, "_doh_query", fake_query)
+    found, ok = public_dns._doh_public_addresses("apibay.org")
+    assert found == []
+    assert ok is False
+    assert "AAAA" not in calls
 
 
 def test_short_setup_secret_is_rejected(tmp_path):

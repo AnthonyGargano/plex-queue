@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,6 +57,17 @@ def _stamp_from_dest(dest: object) -> str | None:
     return datetime.fromtimestamp(mtime, tz=timezone.utc).replace(microsecond=0).isoformat()
 
 
+# The importer and the bot share one process, so a ``trashing`` claim made by this
+# process is live however long the moves take. Only a claim from an earlier run
+# (a crash) can be stale. A per-process token avoids any dependence on the clock.
+_PROCESS_TOKEN = uuid.uuid4().hex
+
+
+def upgrade_claim_is_stale(state: dict) -> bool:
+    """True when a ``trashing`` claim was left behind by a previous process."""
+    return state.get("upgrade_claim_owner") != _PROCESS_TOKEN
+
+
 class Ledger:
     def __init__(self, path: Path, secret: str = ""):
         self.path = path
@@ -69,6 +82,7 @@ class Ledger:
         label: Label,
         *,
         replace_path: str | None = None,
+        replace_paths: list[str] | tuple[str, ...] | None = None,
         replace_height: int | None = None,
         requested_by: int | None = None,
         requester_name: str | None = None,
@@ -113,6 +127,8 @@ class Ledger:
             if replace_path:
                 current["replace_path"] = replace_path
                 current["replace_height"] = replace_height
+                if replace_paths:
+                    current["replace_paths"] = [str(item) for item in replace_paths if item]
                 current.setdefault("upgrade_status", "awaiting_import")
             states[digest] = current
             self._dirty = True
@@ -163,6 +179,72 @@ class Ledger:
             current.update(fields)
             states[info_hash.lower()] = current
             self._dirty = True
+
+    def claim_upgrade_drop(self, info_hash: str, allowed: set[str]) -> dict | None:
+        """Atomically mark upgrade_status='trashing' if still in ``allowed``.
+
+        Prevents a concurrent ``/keep`` or ``/drop`` from racing an automatic
+        upgrade drop. A live ``trashing`` claim is never taken twice; only a
+        stale one (left by a crash) can be reclaimed.
+        """
+        with self._lock:
+            data = self._ensure()
+            states = data.setdefault("states", {})
+            key = info_hash.lower()
+            current = dict(states.get(key) or {})
+            status = current.get("upgrade_status")
+            if status not in allowed:
+                return None
+            if status == "trashing" and not upgrade_claim_is_stale(current):
+                return None
+            previous = dict(current)
+            current["upgrade_status"] = "trashing"
+            current["upgrade_claimed_at"] = time.time()
+            current["upgrade_claim_owner"] = _PROCESS_TOKEN
+            states[key] = current
+            self._dirty = True
+            try:
+                self._flush_unlocked()
+            except OSError:
+                # Nothing moved yet: do not leave a live-looking claim behind.
+                states[key] = previous
+                raise
+            return dict(current)
+
+    def mark_upgrade_if_open(
+        self, info_hash: str, allowed: set[str], **fields,
+    ) -> bool:
+        """Update an upgrade row only while its upgrade_status is still in ``allowed``.
+
+        Keeps a slow importer pass from overwriting a concurrent ``/keep`` or
+        ``/drop`` with a stale status.
+        """
+        with self._lock:
+            data = self._ensure()
+            states = data.setdefault("states", {})
+            key = info_hash.lower()
+            current = dict(states.get(key) or {})
+            if current.get("upgrade_status") not in allowed:
+                return False
+            current.update(fields)
+            states[key] = current
+            self._dirty = True
+            return True
+
+    def keep_upgrade_if_open(self, info_hash: str, allowed: set[str]) -> bool:
+        """Atomically mark upgrade_status='kept' only while still in ``allowed``."""
+        with self._lock:
+            data = self._ensure()
+            states = data.setdefault("states", {})
+            key = info_hash.lower()
+            current = dict(states.get(key) or {})
+            if current.get("upgrade_status") not in allowed:
+                return False
+            current["upgrade_status"] = "kept"
+            states[key] = current
+            self._dirty = True
+            self._flush_unlocked()
+            return True
 
     def link_boost_group(self, original: str, alternate: str) -> str:
         """Link two digests so a finished import can clear the incomplete sibling."""

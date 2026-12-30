@@ -44,3 +44,24 @@ def test_emit_strips_none_and_reserved():
     assert payload["service"] == "plex-queue"
     assert payload["ok"] == 1
     assert "skip" not in payload
+
+
+def test_emit_scrubs_secrets_and_paths(caplog):
+    from plex_queue.events import set_event_secrets
+
+    caplog.set_level(logging.INFO, logger="plex_queue.events")
+    set_event_secrets(("super-secret-value",))
+    try:
+        emit(
+            "bot.error",
+            status="error",
+            error=r"token super-secret-value at E:\TV Shows\Film.mkv",
+        )
+    finally:
+        set_event_secrets(())
+    records = [r for r in caplog.records if r.name == "plex_queue.events"]
+    payload = json.loads(records[-1].getMessage())
+    assert "super-secret-value" not in payload["error"]
+    assert "TV Shows" not in payload["error"]
+    assert "[redacted]" in payload["error"]
+    assert "[path]" in payload["error"]

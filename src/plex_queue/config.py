@@ -96,6 +96,7 @@ class Config:
     # local: Deluge on this PC. hyperv: VM on this PC. ssh: another machine.
     download_mode: str = "hyperv"
     download_name: str = ""
+    auto_drop_upgrades: bool = True
 
     @property
     def host_label(self) -> str:
@@ -160,6 +161,13 @@ def load_config(path: Path | str | None = None) -> Config:
             f"telegram.setup_secret must be at least {_MIN_SETUP_SECRET_LEN} characters "
             "(or leave the placeholder until you set a real one)."
         )
+    raw_auto_drop = incoming.get("auto_drop_upgrades")
+    if raw_auto_drop is None:
+        auto_drop_upgrades = True
+    elif isinstance(raw_auto_drop, bool):
+        auto_drop_upgrades = raw_auto_drop
+    else:
+        raise SystemExit("import.auto_drop_upgrades must be true or false (unquoted).")
     trash_dir = _expand(str(incoming["trash_dir"])) if incoming.get("trash_dir") else None
     tidy_buckets = derive_buckets(roots, movie_dirs, show_dirs, explicit)
     if settings["mode"] == "local":
@@ -199,6 +207,7 @@ def load_config(path: Path | str | None = None) -> Config:
         trash_dir=trash_dir,
         import_margin=int(margin_gb * 1024 ** 3),
         import_every=every * 60,
+        auto_drop_upgrades=auto_drop_upgrades,
         tidy_auto=bool(tidy.get("auto") or False),
         tidy_history_keep=max(50, _int_setting(tidy.get("history_keep"), 2000)),
         tidy_buckets=tidy_buckets,
@@ -365,32 +374,22 @@ def validate_opensubtitles_config(raw) -> OpenSubtitlesConfig | None:
 
 
 def _reject_special_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, label: str) -> None:
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    ):
+    from plex_queue.public_dns import is_special_ip
+
+    if is_special_ip(ip):
         raise SystemExit(f"search.endpoint must not target a private or special IP: {label}")
 
 
 def _assert_public_dns(host: str) -> None:
+    from plex_queue.public_dns import PublicDnsError, resolve_public_ip
+
     try:
-        answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise SystemExit(f"search.endpoint host could not be resolved: {host}") from exc
-    if not answers:
-        raise SystemExit(f"search.endpoint host could not be resolved: {host}")
-    for entry in answers:
-        address = entry[4][0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            log.debug("config._assert_public_dns: handled ValueError", exc_info=True)
-            continue
-        _reject_special_ip(ip, f"{host} -> {address}")
+        resolve_public_ip(host, 443)
+    except PublicDnsError as exc:
+        detail = str(exc)
+        if detail.startswith("host could not be resolved"):
+            raise SystemExit(f"search.endpoint host could not be resolved: {host}") from exc
+        raise SystemExit(f"search.endpoint {detail}") from exc
 
 
 def _expand(value: str) -> Path:
