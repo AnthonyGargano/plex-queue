@@ -137,9 +137,9 @@ class Importer:
             self._notify(notes)
         return notes
 
-    def label_and_import(self, needle: str, kind: str) -> str:
+    def label_and_import(self, needle: str, kind: str, year: int | None = None) -> str:
         with self._lock:
-            text = self._apply_label(needle, kind)
+            text = self._apply_label(needle, kind, year=year)
             notes = self._cycle()
         return "\n\n".join(part for part in [text, *notes] if part)
 
@@ -397,7 +397,9 @@ class Importer:
         deferred_space: list[str] = []
         for group_label, group_files in groups:
             # replace_path only applies to the original (show/movie) label group.
-            replace = state.get("replace_path") if group_label == label else None
+            replace_path = state.get("replace_path") if group_label == label else None
+            if replace_path and not self._replace_path_confirms_label(group_label, replace_path):
+                replace_path = None
             roots, place_name = import_dirs(
                 group_label,
                 download.name,
@@ -405,7 +407,7 @@ class Importer:
                 show_dirs=self.show_dirs,
                 buckets=self.buckets,
                 library=self.library,
-                replace_path=replace,
+                replace_path=replace_path,
             )
             if not roots:
                 return self._once(
@@ -553,13 +555,13 @@ class Importer:
         return infer_show_year(name, title)
 
     def _allow_yearless_show_folder(self, label: Label) -> bool:
-        """Reuse Title/ only when every same-title copy confirms this premiere year."""
+        """Reuse Title/ only with affirmative evidence that it is this series."""
         if (
             self.library is None
             or label.kind != "show"
             or not label.year
         ):
-            return True
+            return False
         copies = self.library.find_if_loaded(
             parse_request(label.title),
         )
@@ -570,16 +572,49 @@ class Importer:
                 return False
             copies = self.library.find_if_loaded(parse_request(label.title))
         from plex_queue.identity import MATCH, copy_match
+        from plex_queue.library import _year_from_show_folder
 
         want = tuple(tokenize(label.title))
-        for copy in copies or self.library.copies:
+        confirmed_yearless = False
+        for copy in copies or ():
             raw = copy.show if copy.kind == "episode" else copy.title
             tokens = copy.tokens or tuple(tokenize(raw or ""))
             if want and tokens and not phrase_match(want, list(tokens)):
                 continue
             if copy_match(label.year, copy) != MATCH:
                 return False
-        return True
+            folder_year = _year_from_show_folder(Path(copy.path)) if copy.path else None
+            if folder_year is None:
+                confirmed_yearless = True
+        return confirmed_yearless
+
+    def _replace_path_confirms_label(self, label: Label, replace_path: str) -> bool:
+        """Refuse a persisted replace path that is not the labeled series."""
+        if label.kind != "show" or not label.year or not replace_path:
+            return True
+        from plex_queue.identity import MATCH, copy_match
+        from plex_queue.library import copy_from_file
+        from plex_queue.models import Copy
+
+        path = Path(replace_path)
+        copy = None
+        if self.library is not None:
+            needle = str(path).replace("\\", "/").lower()
+            for item in getattr(self.library, "copies", ()) or ():
+                if item.path and item.path.replace("\\", "/").lower() == needle:
+                    copy = item
+                    break
+        if copy is None and path.exists():
+            try:
+                copy = copy_from_file(path)
+            except OSError:
+                copy = None
+        if copy is None:
+            copy = Copy(
+                "episode", label.title, None, label.title,
+                label.season, label.episode, None, str(path),
+            )
+        return copy_match(label.year, copy) == MATCH
 
     def _retire_imported(self, download) -> str | None:
         """Remove a finished torrent whose files are already in the library."""
@@ -662,7 +697,7 @@ class Importer:
             job.local.unlink(missing_ok=True)
             raise TransferError(f"Refusing to leave a file outside {root}.")
 
-    def _apply_label(self, needle: str, kind: str) -> str:
+    def _apply_label(self, needle: str, kind: str, year: int | None = None) -> str:
         if kind not in {"movie", "show"}:
             return "Say movie or show."
         chosen, error = pick_for_removal(self.deluge.list_torrents(), needle)
@@ -670,15 +705,22 @@ class Importer:
             return error or "Nothing in Deluge matches that."
         parsed = parse_request(chosen.name)
         title = cleaned_title(chosen.name) or chosen.name
-        year = parsed.year if kind == "movie" else (
+        inferred = parsed.year if kind == "movie" else (
             series_year(chosen.name) or self._infer_label_year(chosen.name, title)
         )
+        if year and inferred and int(year) != int(inferred):
+            return (
+                f"{chosen.short_id} already names {inferred}, "
+                f"so I did not label it as {year}."
+            )
+        resolved = int(year) if year else inferred
         self.ledger.remember(
             chosen.hash,
-            Label(kind, title, year, parsed.season, parsed.episode),
+            Label(kind, title, resolved, parsed.season, parsed.episode),
         )
+        shown = f"{title} ({resolved})" if resolved else title
         return (
-            f"Marked {chosen.short_id} as a {kind}: {title}. "
+            f"Marked {chosen.short_id} as a {kind}: {shown}. "
             "I'll move it when it has finished and a drive has room."
         )
 
@@ -784,6 +826,13 @@ class Importer:
         for info_hash, state in awaiting:
             status = state.get("upgrade_status")
             candidates = candidate_replace_paths(state)
+            if not candidates:
+                continue
+            label = self.ledger.label(info_hash)
+            candidates = [
+                path for path in candidates
+                if label is None or self._replace_path_confirms_label(label, path)
+            ]
             if not candidates:
                 continue
             replace_path = candidates[0]

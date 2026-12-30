@@ -21,6 +21,7 @@ from plex_queue.boost import (
     pick_alternate_hit,
     request_from_label_or_name,
     title_group_key,
+    title_group_key_for_torrent,
     title_group_key_from_label,
     title_key_is_precise,
 )
@@ -622,6 +623,11 @@ class Service:
                     episode=parsed.episode,
                     year=parsed.year,
                     ledger=self.ledger,
+                    request_imdb=(
+                        self._series_imdb_id(parsed)
+                        if getattr(decision.hit, "imdb_id", None) or parsed.imdb_id
+                        else None
+                    ),
                 )
                 same_hash = next(
                     (
@@ -645,11 +651,6 @@ class Service:
                         f"Already in Deluge ({existing.state}, {existing.progress:.0f}%): {shown}"
                     )
                     return text if brief else self._noted(text)
-                if deluge_state == AMBIGUOUS:
-                    return _cannot_confirm(
-                        parsed, display, brief,
-                        torrents=self._ambiguous_deluge_torrents(parsed, torrents),
-                    )
                 label_year = None
                 if same_hash and self.ledger is not None:
                     label = self.ledger.label(same_hash.hash)
@@ -657,15 +658,20 @@ class Service:
                         label_year = label.year
                 if (
                     same_hash
-                    and release_identity(
-                        parsed.year, same_hash.name, ledger_year=label_year,
-                    ) == MATCH
+                    and self._torrent_confirms_request(
+                        parsed, same_hash, hit=decision.hit, ledger_year=label_year,
+                    )
                 ):
                     shown = _pretty_name(same_hash.name)
                     text = (
                         f"Already in Deluge ({same_hash.state}, {same_hash.progress:.0f}%): {shown}"
                     )
                     return text if brief else self._noted(text)
+                if deluge_state == AMBIGUOUS:
+                    return _cannot_confirm(
+                        parsed, display, brief,
+                        torrents=self._ambiguous_deluge_torrents(parsed, torrents),
+                    )
                 if same_hash:
                     if brief:
                         return "Nothing found to queue"
@@ -718,9 +724,12 @@ class Service:
             # Year-qualified TV must send title, premiere year, and season to
             # the provider. A bare-title page can omit the requested season.
             hits = list(self.search.search(specific) or [])
-            if not hits:
-                hits = list(self.search.search(titled, match_as=specific) or [])
-            return self._confirmed_series_hits(parsed, dedupe_hits(hits))
+            confirmed = self._confirmed_series_hits(parsed, dedupe_hits(hits))
+            if self._year_search_needs_fallback(confirmed):
+                fallback = list(self.search.search(titled, match_as=specific) or [])
+                hits = dedupe_hits(hits + fallback)
+                confirmed = self._confirmed_series_hits(parsed, hits)
+            return confirmed
         if (
             parsed.kind == "show"
             and parsed.season is not None
@@ -734,6 +743,16 @@ class Service:
         else:
             hits = self.search.search(specific)
         return self._confirmed_series_hits(parsed, hits)
+
+    def _year_search_needs_fallback(self, hits: list) -> bool:
+        """True when confirmed hits cannot satisfy the configured quality floor."""
+        for hit in hits:
+            if getattr(hit, "seeders", 0) <= 0:
+                continue
+            height = video_height(getattr(hit, "name", ""))
+            if height is None or height >= self.min_height:
+                return False
+        return True
 
     def _ledger_year(self, info_hash: str) -> int | None:
         if self.ledger is None:
@@ -765,6 +784,23 @@ class Service:
             found = shows[0].imdb_id
         self._series_imdb_cache[key] = found
         return found
+
+    def _torrent_confirms_request(
+        self, parsed: Request, torrent, *, hit=None, ledger_year: int | None = None,
+    ) -> bool:
+        """True when this Deluge torrent is the requested series."""
+        if parsed.kind != "show" or not parsed.year:
+            return True
+        provider_imdb = getattr(hit, "imdb_id", None) if hit is not None else None
+        request_imdb = None
+        if provider_imdb or parsed.imdb_id:
+            request_imdb = self._series_imdb_id(parsed)
+        return release_identity(
+            parsed.year, torrent.name,
+            ledger_year=ledger_year if ledger_year is not None else self._ledger_year(torrent.hash),
+            provider_imdb=provider_imdb,
+            request_imdb=request_imdb,
+        ) == MATCH
 
     def _hit_identity(self, parsed: Request, hit) -> str:
         provider_imdb = getattr(hit, "imdb_id", None)
@@ -993,6 +1029,11 @@ class Service:
                     torrents, hit, self.min_height, season=parsed.season, episode=ep,
                     year=parsed.year,
                     ledger=self.ledger,
+                    request_imdb=(
+                        self._series_imdb_id(parsed)
+                        if getattr(hit, "imdb_id", None) or parsed.imdb_id
+                        else None
+                    ),
                 )
                 same_hash = next(
                     (
@@ -1011,10 +1052,6 @@ class Service:
                     )
                     pending.append((ep, existing))
                     continue
-                if self._deluge_series_state(
-                    parsed, torrents, episode=ep,
-                ) == AMBIGUOUS:
-                    continue
                 label_year = None
                 if same_hash and self.ledger is not None:
                     label = self.ledger.label(same_hash.hash)
@@ -1022,11 +1059,15 @@ class Service:
                         label_year = label.year
                 if (
                     same_hash
-                    and release_identity(
-                        parsed.year, same_hash.name, ledger_year=label_year,
-                    ) == MATCH
+                    and self._torrent_confirms_request(
+                        parsed, same_hash, hit=hit, ledger_year=label_year,
+                    )
                 ):
                     pending.append((ep, same_hash))
+                    continue
+                if self._deluge_series_state(
+                    parsed, torrents, episode=ep,
+                ) == AMBIGUOUS:
                     continue
                 if same_hash:
                     continue
@@ -1417,22 +1458,7 @@ class Service:
             for item in live_rows.values():
                 if is_complete(item.state, item.progress):
                     continue
-                item_key = None
-                state = self.ledger.state(item.hash) or {}
-                item_key = str(state.get("title_key") or "").strip() or None
-                if not item_key:
-                    item_key = title_group_key_from_label(self.ledger.label(item.hash))
-                if not item_key:
-                    item_parsed, item_display = request_from_label_or_name(
-                        None, item.name,
-                    )
-                    item_key = title_group_key(
-                        kind=item_parsed.kind,
-                        title=item_display,
-                        year=item_parsed.year,
-                        season=item_parsed.season,
-                        episode=item_parsed.episode,
-                    )
+                item_key = title_group_key_for_torrent(self.ledger, item)
                 if group_key and item_key == group_key:
                     live_group.append(item)
             if not live_group:
@@ -2800,7 +2826,7 @@ def _cannot_confirm(
         name = _pretty_name(getattr(first, "name", "") or "")
         lines.append(f"Blocked by {short}  {name}.")
         lines.append(
-            f"If that download is this series, label it with /sort {short} show. "
+            f"If that download is this series, label it with /sort {short} show {year}. "
             f"If it is the wrong series or unwanted, remove it with /rm {short}. "
             "Then ask again."
         )
@@ -3056,6 +3082,7 @@ def _already_in_deluge(
     episode: int | None = None,
     year: int | None = None,
     ledger=None,
+    request_imdb: str | None = None,
 ) -> Torrent | None:
     """True when Deluge already has this confirmed series release."""
     hit_parsed = parse_request(hit.name)
@@ -3070,13 +3097,16 @@ def _already_in_deluge(
             label = ledger.label(torrent.hash)
             if label is not None:
                 label_year = label.year
+        same_hash = torrent.hash.lower() == hit.info_hash.lower()
         if want_year:
             identity = release_identity(
                 want_year, torrent.name, ledger_year=label_year,
+                provider_imdb=getattr(hit, "imdb_id", None) if same_hash else None,
+                request_imdb=request_imdb if same_hash else None,
             )
             if identity != MATCH:
                 continue
-        if torrent.hash.lower() == hit.info_hash.lower():
+        if same_hash:
             return torrent
         if not _same_show_release(
             want_season, want_episode, torrent_parsed.season, torrent_parsed.episode,

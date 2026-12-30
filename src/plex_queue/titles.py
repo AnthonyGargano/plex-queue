@@ -495,34 +495,29 @@ def film_show_title(text: str) -> str | None:
 def title_before_season(text: str) -> str | None:
     """Text before the first SxxExx / Season N marker (show name, not episode title).
 
-    ``I Spy - S03E05 - Philotimo`` → ``I Spy``. Returns None when no marker.
+    ``I Spy - S03E05 - Philotimo`` → ``I Spy``. Returns None when no marker
+    is present, and an empty string when the name begins with a marker.
     """
     work = str(text or "").strip()
     if not work:
         return None
     probe = work.replace(".", " ").replace("_", " ")
     cut: int | None = None
-    for pattern in (SEASON_EP, X_EP, SEASON_WORD):
+    for pattern in (SEASON_EP, X_EP, SEASON_WORD, SEASON_ONLY):
         match = pattern.search(probe)
-        if match:
-            cut = match.start()
-            break
-    if cut is None:
-        match = SEASON_ONLY.search(probe)
-        if match:
+        if match and (cut is None or match.start() < cut):
             cut = match.start()
     if cut is None:
         return None
     head = probe[:cut].strip(" -._\t")
-    head = " ".join(head.split())
-    return head or None
+    return " ".join(head.split())
 
 
 def series_year(text: str) -> int | None:
     """Premiere year from a TV name. Only a year before Sxx is classified."""
     head = title_before_season(text)
     if head is not None:
-        return parse_request(head).year
+        return parse_request(head).year if head else None
     return parse_request(text).year
 
 

@@ -136,14 +136,18 @@ def title_group_key_from_label(label) -> str | None:
 def title_group_key_for_torrent(ledger, torrent: Torrent) -> str | None:
     """Resolve a title key from ledger label/state, else parse the torrent name."""
     if ledger is not None:
-        state = ledger.state(torrent.hash) or {}
-        stored = str(state.get("title_key") or "").strip()
-        if stored:
-            return stored
         label = ledger.label(torrent.hash)
         keyed = title_group_key_from_label(label)
+        if keyed and title_key_is_precise(keyed):
+            return keyed
+        state = ledger.state(torrent.hash) or {}
+        stored = str(state.get("title_key") or "").strip()
+        if stored and title_key_is_precise(stored):
+            return stored
         if keyed:
             return keyed
+        if stored:
+            return stored
     parsed, display = request_from_label_or_name(None, torrent.name)
     return title_group_key(
         kind=parsed.kind,
@@ -190,14 +194,19 @@ def _confirmed_torrent_year(ledger, torrent: Torrent | None) -> int | None:
     """Premiere/release year only when the torrent identity is confirmed."""
     if torrent is None:
         return None
+    parsed = parse_request(torrent.name)
+    if parsed.season is not None:
+        name_year = classified_premiere_year(torrent.name)
+    else:
+        name_year = parsed.year
+    ledger_year = None
     if ledger is not None:
         label = ledger.label(torrent.hash)
         if label is not None and label.year:
-            return int(label.year)
-    parsed = parse_request(torrent.name)
-    if parsed.season is not None:
-        return classified_premiere_year(torrent.name)
-    return parsed.year
+            ledger_year = int(label.year)
+    if name_year and ledger_year and name_year != ledger_year:
+        return None
+    return name_year or ledger_year
 
 
 def _boost_siblings_share_confirmed_series(

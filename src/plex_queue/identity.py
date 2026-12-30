@@ -80,9 +80,19 @@ def release_identity(
     """
     if not request_year:
         return MATCH
-    if ledger_year:
-        return MATCH if ledger_year == request_year else MISMATCH
     name_identity = _name_identity(request_year, name)
+    if ledger_year:
+        ledger_identity = MATCH if ledger_year == request_year else MISMATCH
+        if name_identity == MISMATCH and ledger_identity == MATCH:
+            return CONFLICT
+        if name_identity == MATCH and ledger_identity == MISMATCH:
+            return CONFLICT
+        if name_identity == MATCH:
+            return MATCH
+        if ledger_identity == MATCH and name_identity == AMBIGUOUS:
+            name_identity = MATCH
+        elif ledger_identity == MISMATCH:
+            return MISMATCH
     provider_id, provider_state = normalize_imdb_id(provider_imdb)
     request_id, request_state = normalize_imdb_id(request_imdb)
     if provider_state != IMDB_PRESENT or request_state != IMDB_PRESENT:
